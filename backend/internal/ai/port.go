@@ -44,18 +44,18 @@ type ForecastRequest struct {
 
 // ForecastResponse mirrors ml.forecast (read via contract.v_forecast).
 type ForecastResponse struct {
-	ForecastUID    uuid.UUID
-	ModelVersionID *int64
-	ResourceUID    uuid.UUID
-	TargetMetric   string
-	HorizonSteps   int
-	StepUnit       string
-	PeriodStartUTC time.Time
-	YPred          float64
-	YLower         *float64
-	YUpper         *float64
-	Alpha          float64
-	GeneratedAt    time.Time
+	ForecastUID    uuid.UUID `json:"forecast_uid"`
+	ModelVersionID *int64    `json:"model_version_id"`
+	ResourceUID    uuid.UUID `json:"resource_uid"`
+	TargetMetric   string    `json:"target_metric"`
+	HorizonSteps   int       `json:"horizon_steps"`
+	StepUnit       string    `json:"step_unit"`
+	PeriodStartUTC time.Time `json:"period_start_utc"`
+	YPred          float64   `json:"y_pred"`
+	YLower         *float64  `json:"y_lower"`
+	YUpper         *float64  `json:"y_upper"`
+	Alpha          float64   `json:"alpha"`
+	GeneratedAt    time.Time `json:"generated_at"`
 }
 
 // EvidencePack is the structured input to LLMPort.ExplainRecommendation.

@@ -767,6 +767,20 @@ func (r *MembershipResolver) ResolveProjectRole(ctx context.Context, userID, pro
 	return r.ResolveOrgRole(ctx, userID, proj.OrganizationID)
 }
 
+// DefaultOrg uses the same active membership for login and token rotation.
+func (r *MembershipResolver) DefaultOrg(ctx context.Context, userID uuid.UUID) (uuid.UUID, string, error) {
+	memberships, err := r.repo.ListMembershipsByUser(ctx, userID)
+	if err != nil {
+		return uuid.Nil, "", err
+	}
+	for _, membership := range memberships {
+		if membership.Status == "active" {
+			return membership.OrgID, membership.MembershipRole, nil
+		}
+	}
+	return uuid.Nil, "viewer", nil
+}
+
 // SystemRoles returns the codes of the system roles assigned to a user.
 func (r *MembershipResolver) SystemRoles(ctx context.Context, userID uuid.UUID) ([]string, error) {
 	userRoles, err := r.repo.ListUserRolesByUser(ctx, userID)

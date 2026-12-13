@@ -47,9 +47,11 @@ func (a *PasswordAdapter) Authenticate(ctx context.Context, cred iam.Credentials
 	}
 
 	// Resolve org context
-	orgID, orgRole, _ := a.resolveDefaultOrg(ctx, user.ID)
-
 	resolver := iam.NewMembershipResolver(a.repo)
+	orgID, orgRole, err := resolver.DefaultOrg(ctx, user.ID)
+	if err != nil {
+		return iam.IdentityContext{}, err
+	}
 	systemRoles, _ := resolver.SystemRoles(ctx, user.ID)
 	perms, _ := resolver.ResolvePermissions(ctx, user.ID, orgID, nil)
 
@@ -70,17 +72,4 @@ func (a *PasswordAdapter) Authenticate(ctx context.Context, cred iam.Credentials
 	}
 
 	return ic, nil
-}
-
-func (a *PasswordAdapter) resolveDefaultOrg(ctx context.Context, userID uuid.UUID) (uuid.UUID, string, error) {
-	memberships, err := a.repo.ListMembershipsByUser(ctx, userID)
-	if err != nil || len(memberships) == 0 {
-		return uuid.Nil, "viewer", nil
-	}
-	for _, m := range memberships {
-		if m.Status == "active" {
-			return m.OrgID, m.MembershipRole, nil
-		}
-	}
-	return memberships[0].OrgID, memberships[0].MembershipRole, nil
 }

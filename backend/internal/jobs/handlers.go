@@ -43,7 +43,7 @@ func RegisterRoutes(mux *http.ServeMux, svc Service, authMW *middleware.AuthMidd
 	mux.Handle("GET /api/v1/jobs/{id}",
 		authMW.Handler(middleware.RequirePermission(perm, "jobs", "read")(http.HandlerFunc(handleGet(svc)))))
 	mux.Handle("DELETE /api/v1/jobs/{id}",
-		authMW.Handler(middleware.RequirePermission(perm, "jobs", "write")(http.HandlerFunc(handleCancel(svc)))))
+		authMW.Handler(middleware.RequirePermission(perm, "jobs", "cancel")(http.HandlerFunc(handleCancel(svc)))))
 }
 
 func handleEnqueue(svc Service) http.HandlerFunc {

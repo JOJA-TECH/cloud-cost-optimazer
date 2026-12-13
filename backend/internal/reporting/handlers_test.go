@@ -11,8 +11,64 @@ import (
 
 	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/iam"
 	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/iam/middleware"
+	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/jobs"
 	"github.com/google/uuid"
 )
+
+type reportQueueStub struct {
+	jobs.Service
+	input jobs.EnqueueInput
+}
+
+func (q *reportQueueStub) Enqueue(_ context.Context, input jobs.EnqueueInput) (*jobs.Job, error) {
+	q.input = input
+	return &jobs.Job{ID: uuid.New(), Type: input.Type, Status: jobs.JobStatusQueued}, nil
+}
+
+func TestQueuedReportPreservesValidatedScopeAndDispatches(t *testing.T) {
+	service, err := newHandlerTestService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, resourceID := uuid.New(), uuid.New()
+	identity := iam.NewIdentityContext(uuid.New(), "", "", "test")
+	identity.ProjectID = &projectID
+	queue := &reportQueueStub{}
+	handler := queueOptimizationReportHandler(service, reportPermissionStub{}, queue)
+	request := func(audit, trace bool) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"resource_uid": resourceID, "format": "json",
+			"from": "2026-10-01T00:00:00Z", "to": "2026-10-02T00:00:00Z",
+			"include_audit": audit, "include_trace": trace,
+			"parameters": map[string]any{"resource_uid": uuid.New(), "include_audit": true, "label": "test"},
+		})
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/reports", bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		handler(w, r.WithContext(iam.WithIdentityContext(r.Context(), identity)))
+		return w
+	}
+	if request(false, true).Code != 400 || request(true, true).Code != 403 || queue.input.Type != "" {
+		t.Fatal("invalid or unauthorized trace should not be queued")
+	}
+	w := request(false, false)
+	if w.Code != 202 || queue.input.Type != "report:optimization" {
+		t.Fatalf("dispatch: %d %s", w.Code, w.Body)
+	}
+	var payload struct {
+		UID uuid.UUID `json:"report_job_uid"`
+	}
+	if err := json.Unmarshal(queue.input.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	job, err := service.GetJob(context.Background(), payload.UID)
+	if err != nil || job.ProjectID != projectID {
+		t.Fatalf("queued job: %+v %v", job, err)
+	}
+	input, err := parseOptimizationReportInput(job.Parameters)
+	if err != nil || input.ResourceUID != resourceID || input.IncludeAudit || input.Parameters["label"] != "test" {
+		t.Fatalf("unexpected worker input: %+v %v", input, err)
+	}
+}
 
 func TestGenerateOptimizationHandlerReturnsReportAndArtifact(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
@@ -198,7 +254,7 @@ func TestGenerateOptimizationHandlerRejectsInvalidRequestAndMissingProject(t *te
 func newHandlerTestService() (*Service, error) {
 	return NewService(Dependencies{
 		DataProvider: &reportDataProviderStub{},
-		Repository:   &reportRepositoryStub{},
+		Repository:   &reportRepositoryStub{jobs: make(map[uuid.UUID]ReportGenerationJob)},
 		ResourceScope: reportResourceScopeStub{
 			allowed: true,
 		},

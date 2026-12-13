@@ -198,6 +198,7 @@ func (r *repository) MarkCompleted(ctx context.Context, id uuid.UUID, durationMs
 		Where("id = ? AND status IN (?, ?)", id, JobStatusQueued, JobStatusRunning).
 		Updates(map[string]any{
 			"status":      JobStatusCompleted,
+			"last_error":  nil,
 			"finished_at": now,
 			"duration_ms": durationMs,
 			"updated_at":  now,
@@ -238,12 +239,16 @@ func (r *repository) Reprogram(ctx context.Context, job *Job) error {
 	if job == nil || job.ID == uuid.Nil {
 		return ErrInvalidInput
 	}
-	now := time.Now().UTC()
-	job.UpdatedAt = now
-	// Nombres de campo Go: GORM aplica el tag de columna (Error -> last_error).
-	return r.db.WithContext(ctx).Model(job).
-		Select("Status", "ScheduledAt", "Error", "UpdatedAt").
-		Updates(job).Error
+	result := r.db.WithContext(ctx).Model(&Job{}).
+		Where("id = ? AND status IN (?, ?)", job.ID, JobStatusQueued, JobStatusRunning).
+		Updates(map[string]any{
+			"status": JobStatusQueued, "scheduled_at": job.ScheduledAt,
+			"last_error": job.Error, "updated_at": time.Now().UTC(),
+		})
+	if result.Error == nil && result.RowsAffected == 0 {
+		return ErrJobTerminal
+	}
+	return result.Error
 }
 
 // isUniqueViolation detecta violación de unique index (Postgres).

@@ -1,6 +1,7 @@
 package reporting
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/iam"
 	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/iam/middleware"
+	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/jobs"
 	"github.com/google/uuid"
 )
 
@@ -18,6 +20,7 @@ func RegisterRoutes(
 	svc *Service,
 	authMiddleware *middleware.AuthMiddleware,
 	permissions iam.PermissionChecker,
+	queue jobs.Service,
 ) {
 	handler := middleware.RequirePermission(permissions, "reports", "write")(
 		http.HandlerFunc(generateOptimizationHandler(svc, permissions)),
@@ -30,9 +33,10 @@ func RegisterRoutes(
 	mux.Handle("GET /api/v1/reports/{uid}", authMiddleware.Handler(getHandler))
 
 	queueHandler := middleware.RequirePermission(permissions, "reports", "write")(
-		http.HandlerFunc(queueOptimizationReportHandler(svc, permissions)),
+		http.HandlerFunc(queueOptimizationReportHandler(svc, permissions, queue)),
 	)
 	mux.Handle("POST /api/v1/reports", authMiddleware.Handler(queueHandler))
+	mux.Handle("POST /api/v1/jobs/report", authMiddleware.Handler(queueHandler))
 
 	statusHandler := middleware.RequirePermission(permissions, "reports", "read")(
 		http.HandlerFunc(getJobStatusHandler(svc, permissions)),
@@ -55,6 +59,14 @@ func GenerateOptimizationHandler(svc *Service) http.HandlerFunc {
 }
 
 func generateOptimizationHandler(svc *Service, permissions iam.PermissionChecker) http.HandlerFunc {
+	return optimizationHandler(svc, permissions, nil, false)
+}
+
+func queueOptimizationReportHandler(svc *Service, permissions iam.PermissionChecker, queue jobs.Service) http.HandlerFunc {
+	return optimizationHandler(svc, permissions, queue, true)
+}
+
+func optimizationHandler(svc *Service, permissions iam.PermissionChecker, queue jobs.Service, async bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeReportError(w, http.StatusServiceUnavailable, "REPORTING_UNAVAILABLE", "reporting service is not configured")
@@ -98,7 +110,7 @@ func generateOptimizationHandler(svc *Service, permissions iam.PermissionChecker
 			writeReportError(w, http.StatusBadRequest, "INVALID_PERIOD", "to must be an RFC3339 timestamp")
 			return
 		}
-		report, err := svc.GenerateOptimizationReport(r.Context(), OptimizationReportInput{
+		input := OptimizationReportInput{
 			ProjectID:          *identity.ProjectID,
 			ResourceUID:        resourceUID,
 			From:               from.UTC(),
@@ -112,7 +124,44 @@ func generateOptimizationHandler(svc *Service, permissions iam.PermissionChecker
 			Title:              request.Title,
 			RequestedBy:        identity.UserID,
 			Parameters:         request.Parameters,
-		})
+		}
+		if async {
+			if queue == nil {
+				writeReportError(w, http.StatusServiceUnavailable, "JOBS_UNAVAILABLE", "asynchronous reports require a PostgreSQL worker")
+				return
+			}
+			job, err := svc.QueueOptimizationReport(r.Context(), input)
+			if err != nil {
+				writeReportDomainError(w, err)
+				return
+			}
+			payload, _ := json.Marshal(map[string]uuid.UUID{"report_job_uid": job.UID})
+			workerJob, err := queue.Enqueue(r.Context(), jobs.EnqueueInput{
+				Type: "report:optimization", Payload: payload,
+				OrganizationID: &identity.OrgID, ProjectID: identity.ProjectID,
+			})
+			if err != nil {
+				// Do not leave a request queued without a worker job.
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				defer cancel()
+				if cancelErr := svc.CancelJob(ctx, job.UID); cancelErr != nil {
+					writeReportDomainError(w, cancelErr)
+					return
+				}
+				writeReportError(w, http.StatusServiceUnavailable, "JOBS_UNAVAILABLE", "failed to enqueue report")
+				return
+			}
+			if r.Pattern == "POST /api/v1/jobs/report" {
+				writeReportJSON(w, http.StatusAccepted, workerJob.ToDTO())
+				return
+			}
+			writeReportJSON(w, http.StatusAccepted, map[string]any{
+				"job_uid": job.UID, "status": job.Status, "report_uid": job.ReportUID,
+				"created_at": job.CreatedAt, "report_type": job.ReportType,
+			})
+			return
+		}
+		report, err := svc.GenerateOptimizationReport(r.Context(), input)
 		if err != nil {
 			writeReportDomainError(w, err)
 			return
@@ -314,78 +363,6 @@ func canAccessReport(identity iam.IdentityContext, report Report) bool {
 	return false
 }
 
-func queueOptimizationReportHandler(svc *Service, permissions iam.PermissionChecker) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if svc == nil {
-			writeReportError(w, http.StatusServiceUnavailable, "REPORTING_UNAVAILABLE", "reporting service is not configured")
-			return
-		}
-		identity, ok := iam.IdentityContextFromContext(r.Context())
-		if !ok || identity.UserID == uuid.Nil {
-			writeReportError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authenticated actor is unavailable")
-			return
-		}
-		if identity.ProjectID == nil || *identity.ProjectID == uuid.Nil {
-			writeReportError(w, http.StatusBadRequest, "PROJECT_REQUIRED", "select an authorized project using X-Project-ID")
-			return
-		}
-		var request optimizationReportRequest
-		if err := decodeOptimizationReportRequest(w, r, &request); err != nil {
-			writeReportError(w, http.StatusBadRequest, "INVALID_REPORT_REQUEST", err.Error())
-			return
-		}
-		resourceUID, err := uuid.Parse(request.ResourceUID)
-		if err != nil || resourceUID == uuid.Nil {
-			writeReportError(w, http.StatusBadRequest, "INVALID_RESOURCE_UID", "resource_uid must be a non-zero UUID")
-			return
-		}
-		from, err := time.Parse(time.RFC3339, request.From)
-		if err != nil {
-			writeReportError(w, http.StatusBadRequest, "INVALID_PERIOD", "from must be an RFC3339 timestamp")
-			return
-		}
-		to, err := time.Parse(time.RFC3339, request.To)
-		if err != nil {
-			writeReportError(w, http.StatusBadRequest, "INVALID_PERIOD", "to must be an RFC3339 timestamp")
-			return
-		}
-		job, err := svc.QueueOptimizationReport(r.Context(), OptimizationReportInput{
-			ProjectID:          *identity.ProjectID,
-			ResourceUID:        resourceUID,
-			From:               from.UTC(),
-			To:                 to.UTC(),
-			Format:             ReportFormat(request.Format),
-			IncludeAudit:       requestedAuditOptionBool(request),
-			RecommendationUIDs: request.RecommendationUIDs,
-			IncludeEvidence:    boolValueOrDefault(request.IncludeEvidence, true),
-			IncludeRisks:       boolValueOrDefault(request.IncludeRisks, true),
-			IncludeMetrics:     boolValueOrDefault(request.IncludeMetrics, true),
-			Title:              request.Title,
-			RequestedBy:        identity.UserID,
-			Parameters:         request.Parameters,
-		})
-		if err != nil {
-			writeReportDomainError(w, err)
-			return
-		}
-		writeReportJSON(w, http.StatusAccepted, map[string]any{
-			"job_uid":     job.UID,
-			"status":      job.Status,
-			"report_uid":  job.ReportUID,
-			"created_at":  job.CreatedAt,
-			"report_type": job.ReportType,
-		})
-	}
-}
-
-func requestedAuditOptionBool(request optimizationReportRequest) bool {
-	includeAudit, err := requestedAuditOption(request)
-	if err != nil {
-		return false
-	}
-	return includeAudit
-}
-
 func getJobStatusHandler(svc *Service, permissions iam.PermissionChecker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
@@ -419,13 +396,13 @@ func getJobStatusHandler(svc *Service, permissions iam.PermissionChecker) http.H
 			}
 		}
 		writeReportJSON(w, http.StatusOK, map[string]any{
-			"job_uid":     job.UID,
-			"status":      job.Status,
-			"report_uid":  job.ReportUID,
-			"artifact_uid": job.ArtifactUID,
-			"created_at":  job.CreatedAt,
-			"started_at":  job.StartedAt,
-			"completed_at": job.CompletedAt,
+			"job_uid":       job.UID,
+			"status":        job.Status,
+			"report_uid":    job.ReportUID,
+			"artifact_uid":  job.ArtifactUID,
+			"created_at":    job.CreatedAt,
+			"started_at":    job.StartedAt,
+			"completed_at":  job.CompletedAt,
 			"error_message": job.ErrorMessage,
 		})
 	}

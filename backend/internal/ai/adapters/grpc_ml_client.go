@@ -58,8 +58,14 @@ func (c *GrpcMLClient) Close() error {
 
 // ValidateContract confirms the ML service is reachable and serving a model.
 func (c *GrpcMLClient) ValidateContract(ctx context.Context) error {
-	if _, err := c.client.GetModelInfo(ctx, &forecastv1.GetModelInfoRequest{}); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	info, err := c.client.GetModelInfo(ctx, &forecastv1.GetModelInfoRequest{})
+	if err != nil {
 		return ai.NewError(ai.CodeMLUnavailable, "ML contract not ready: "+err.Error(), ai.ErrMLUnavailable)
+	}
+	if !info.GetReady() || info.GetHorizonMinutes() != 60 {
+		return ai.NewError(ai.CodeMLUnavailable, "ML model not ready for the hourly contract", ai.ErrMLUnavailable)
 	}
 	return nil
 }
@@ -107,7 +113,8 @@ func (c *GrpcMLClient) Forecast(ctx context.Context, req ai.ForecastRequest) (uu
 		RequestId:      req.RequestID,
 	}
 	if !req.PeriodStartUTC.IsZero() {
-		serverReq.CutoffTime = timestamppb.New(req.PeriodStartUTC)
+		// Python accepts the last observed bucket, not the forecast bucket.
+		serverReq.CutoffTime = timestamppb.New(req.PeriodStartUTC.Add(-time.Duration(horizon) * time.Minute))
 	}
 
 	resp, err := c.client.Predict(ctx, serverReq)

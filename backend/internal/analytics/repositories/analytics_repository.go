@@ -271,6 +271,18 @@ func (r *AnalyticsRepository) WritePercentileStatistics(ctx context.Context, res
 	return int(result.RowsAffected), nil
 }
 
+func periodWindow(from, to time.Time) func(*gorm.DB) *gorm.DB {
+	return func(db *gorm.DB) *gorm.DB {
+		if !from.IsZero() {
+			db = db.Where("period_start_utc >= ?", from.UTC())
+		}
+		if !to.IsZero() {
+			db = db.Where("period_start_utc < ?", to.UTC())
+		}
+		return db
+	}
+}
+
 func (r *AnalyticsRepository) PercentileStatistic(ctx context.Context, resourceUID uuid.UUID, metricCode string, periodType string, from, to time.Time) ([]analytics.PercentileResult, error) {
 	resourceID, err := r.ResolveResourceID(ctx, resourceUID)
 	if err != nil {
@@ -278,8 +290,8 @@ func (r *AnalyticsRepository) PercentileStatistic(ctx context.Context, resourceU
 	}
 	db := r.db.WithContext(ctx).
 		Table(database.TableName(r.db, "feat", "percentile_statistic")).
-		Where("resource_id = ? AND period_type = ? AND metric_code = ? AND period_start_utc >= ? AND period_start_utc < ?",
-			resourceID, periodType, metricCode, from, to).
+		Where("resource_id = ? AND period_type = ? AND metric_code = ?", resourceID, periodType, metricCode).
+		Scopes(periodWindow(from, to)).
 		Order("period_start_utc ASC, percentile ASC")
 
 	var rows []percentileStatRow
@@ -291,14 +303,14 @@ func (r *AnalyticsRepository) PercentileStatistic(ctx context.Context, resourceU
 		out = append(out, analytics.PercentileResult{
 			ResourceUID:       resourceUID,
 			PeriodType:        row.PeriodType,
-			PeriodStartUTC:    row.PeriodStartUTC,
+			PeriodStartUTC:    row.PeriodStartUTC.UTC(),
 			MetricCode:        row.MetricCode,
 			Percentile:        row.Percentile,
 			Value:             row.Value,
 			Method:            row.Method,
 			ObservationCount:  row.ObservationCount,
 			SourceGranularity: row.SourceGranularity,
-			ComputedAt:        row.ComputedAt,
+			ComputedAt:        row.ComputedAt.UTC(),
 		})
 	}
 	return out, nil
@@ -384,8 +396,8 @@ func (r *AnalyticsRepository) FeatureSnapshot(ctx context.Context, resourceUID u
 	}
 	db := r.db.WithContext(ctx).
 		Table(database.TableName(r.db, "feat", "feature_snapshot")).
-		Where("resource_id = ? AND period_type = ? AND period_start_utc >= ? AND period_start_utc < ?",
-			resourceID, periodType, from, to).
+		Where("resource_id = ? AND period_type = ?", resourceID, periodType).
+		Scopes(periodWindow(from, to)).
 		Order("period_start_utc ASC").
 		Limit(limit)
 
@@ -398,8 +410,8 @@ func (r *AnalyticsRepository) FeatureSnapshot(ctx context.Context, resourceUID u
 		out = append(out, analytics.FeatureSnapshotRow{
 			ResourceUID:        resourceUID,
 			PeriodType:         row.PeriodType,
-			PeriodStartUTC:     row.PeriodStartUTC,
-			PeriodEndUTC:       row.PeriodEndUTC,
+			PeriodStartUTC:     row.PeriodStartUTC.UTC(),
+			PeriodEndUTC:       row.PeriodEndUTC.UTC(),
 			SKUID:              row.SKUID,
 			ConfigSnapshotID:   row.ConfigSnapshotID,
 			ComputeModel:       row.ComputeModel,
@@ -428,7 +440,7 @@ func (r *AnalyticsRepository) FeatureSnapshot(ctx context.Context, resourceUID u
 			DeadlockCount:      valueOrZero(row.DeadlockCount),
 			LatencyP95Ms:       row.LatencyP95Ms,
 			AvailableMetrics:   featureSnapshotAvailableMetrics(row),
-			ComputedAt:         row.ComputedAt,
+			ComputedAt:         row.ComputedAt.UTC(),
 		})
 	}
 	return out, nil
@@ -444,14 +456,14 @@ func (r *AnalyticsRepository) Trend(ctx context.Context, resourceUID uuid.UUID, 
 	type trendRow struct {
 		PeriodStartUTC time.Time
 		CPUSlope       *float64
-		StorageGrowth  *float64
+		ComputedAt     time.Time
 	}
 	var rows []trendRow
 	err = r.db.WithContext(ctx).
 		Table(database.TableName(r.db, "feat", "feature_snapshot")).
-		Where("resource_id = ? AND period_type = '1h' AND period_start_utc >= ? AND period_start_utc < ?",
-			resourceID, from, to).
-		Select("period_start_utc, cpu_slope, storage_growth_bytes").
+		Where("resource_id = ? AND period_type = '1h'", resourceID).
+		Scopes(periodWindow(from, to)).
+		Select("period_start_utc, cpu_slope, computed_at").
 		Order("period_start_utc ASC").
 		Scan(&rows).Error
 	if err != nil {
@@ -465,10 +477,10 @@ func (r *AnalyticsRepository) Trend(ctx context.Context, resourceUID uuid.UUID, 
 		out = append(out, analytics.TrendResult{
 			ResourceUID: resourceUID,
 			MetricCode:  "cpu_avg",
-			WindowStart: row.PeriodStartUTC,
-			WindowEnd:   row.PeriodStartUTC.Add(time.Hour),
+			WindowStart: row.PeriodStartUTC.UTC(),
+			WindowEnd:   row.PeriodStartUTC.UTC().Add(time.Hour),
 			Slope:       *row.CPUSlope,
-			ComputedAt:  time.Now().UTC(),
+			ComputedAt:  row.ComputedAt.UTC(),
 		})
 	}
 	return out, nil
@@ -490,8 +502,8 @@ func (r *AnalyticsRepository) WorkloadPattern(ctx context.Context, resourceUID u
 	var rows []patternRow
 	err = r.db.WithContext(ctx).
 		Table(database.TableName(r.db, "feat", "feature_snapshot")).
-		Where("resource_id = ? AND period_type = '1h' AND period_start_utc >= ? AND period_start_utc < ?",
-			resourceID, from, to).
+		Where("resource_id = ? AND period_type = '1h'", resourceID).
+		Scopes(periodWindow(from, to)).
 		Select("hour_of_day, is_peak_hour, workload_intensity, workload_run_id").
 		Order("period_start_utc ASC").
 		Scan(&rows).Error
@@ -791,13 +803,7 @@ func (r *AnalyticsRepository) Forecasts(ctx context.Context, resourceUID uuid.UU
 	if targetMetric != "" {
 		db = db.Where("target_metric = ?", targetMetric)
 	}
-	if !from.IsZero() {
-		db = db.Where("period_start_utc >= ?", from)
-	}
-	if !to.IsZero() {
-		db = db.Where("period_start_utc < ?", to)
-	}
-	db = db.Order("period_start_utc ASC, horizon_steps ASC")
+	db = db.Scopes(periodWindow(from, to)).Order("period_start_utc ASC, horizon_steps ASC")
 
 	var rows []forecastRow
 	if err := db.Scan(&rows).Error; err != nil {
@@ -812,12 +818,12 @@ func (r *AnalyticsRepository) Forecasts(ctx context.Context, resourceUID uuid.UU
 			TargetMetric:   row.TargetMetric,
 			HorizonSteps:   row.HorizonSteps,
 			StepUnit:       row.StepUnit,
-			PeriodStartUTC: row.PeriodStartUTC,
+			PeriodStartUTC: row.PeriodStartUTC.UTC(),
 			YPred:          row.YPred,
 			YLower:         row.YLower,
 			YUpper:         row.YUpper,
 			Alpha:          row.Alpha,
-			GeneratedAt:    row.GeneratedAt,
+			GeneratedAt:    row.GeneratedAt.UTC(),
 		})
 	}
 	return out, nil

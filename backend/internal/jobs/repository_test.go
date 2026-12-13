@@ -124,7 +124,7 @@ func TestRepositoryMarkFailedAndReprogram(t *testing.T) {
 	repo := newRepo(t)
 	ctx := context.Background()
 
-	job := &jobs.Job{Type: "x", Payload: `{}`, MaxAttempts: 2}
+	job := &jobs.Job{Type: "x", Payload: `{}`, MaxAttempts: 2, Status: jobs.JobStatusRunning}
 	if err := repo.Create(ctx, job); err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -159,6 +159,9 @@ func TestRepositoryMarkFailedAndReprogram(t *testing.T) {
 	}
 	if got.Status != jobs.JobStatusFailed {
 		t.Fatalf("expected failed, got %s", got.Status)
+	}
+	if err := repo.Reprogram(ctx, job); !errors.Is(err, jobs.ErrJobTerminal) {
+		t.Fatalf("retry must not reopen terminal job: %v", err)
 	}
 	if got.Error == nil || *got.Error != "boom" {
 		t.Fatalf("expected error 'boom', got %v", got.Error)

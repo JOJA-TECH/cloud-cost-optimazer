@@ -180,6 +180,9 @@ func main() {
 	if err := database.Migrate(db); err != nil {
 		log.Fatalf("migrate database: %v", err)
 	}
+	if err := iam.SeedSystemRoles(db); err != nil {
+		log.Fatalf("seed system roles: %v", err)
+	}
 	if err := iam.SeedRecommendationPermissions(db); err != nil {
 		log.Fatalf("seed recommendation permissions: %v", err)
 	}
@@ -194,6 +197,11 @@ func main() {
 	}
 
 	// ── Jobs (durable queue, Fase 3 del roadmap) ─────────────────────────
+	if db.Dialector.Name() == "sqlite" {
+		if err := db.AutoMigrate(&jobs.Job{}); err != nil {
+			log.Fatalf("migrate jobs: %v", err)
+		}
+	}
 	jobRepo := jobs.NewRepository(db)
 	jsvc := jobs.NewService(jobRepo)
 	jw := jobs.NewWorker(jobRepo, envInt("CCO_JOBS_WORKERS", 4), 5*time.Second)
@@ -484,7 +492,17 @@ func main() {
 		if err != nil {
 			return err
 		}
-		return reportService.ProcessJob(ctx, uid)
+		job, err := reportService.GetJob(ctx, uid)
+		if err != nil {
+			return err
+		}
+		if job.Status == reporting.ReportJobStatusCancelled || job.Status == reporting.ReportJobStatusCompleted {
+			return nil
+		}
+		actor := iam.NewIdentityContext(job.RequestedBy, "", "", "report_worker")
+		actor.ProjectID = &job.ProjectID
+		actor.CorrelationID = uid.String()
+		return reportService.ProcessJob(iam.WithIdentityContext(ctx, actor), uid)
 	})
 
 	// analytics:compute ejecuta una operación analítica pesada de forma
@@ -778,7 +796,7 @@ func main() {
 		mux.Handle("GET /auth/oidc/session", iam.NewOIDCSessionHandler(tokenMgr))
 	}
 	mux.Handle("POST /auth/m2m/token", iam.NewM2MTokenHandler(spAdapter, tokenMgr))
-	mux.Handle("POST /auth/token/refresh", iam.NewTokenRefreshHandler(tokenMgr, userRepo))
+	mux.Handle("POST /auth/token/refresh", iam.NewTokenRefreshHandler(tokenMgr, repo))
 
 	// Protected example: list users (requires platform_admin)
 	mux.Handle("GET /api/v1/users",
@@ -834,8 +852,8 @@ func main() {
 					"version":          m.Version,
 					"framework":        ptrStr(m.Framework),
 					"stage":            m.Stage,
-					"params":           ptrStr(m.Params),
-					"metrics_summary":  ptrStr(m.MetricsSummary),
+					"params":           modelJSON(m.Params),
+					"metrics_summary":  modelJSON(m.MetricsSummary),
 					"promoted_at":      ptrTime(m.PromotedAt),
 					"created_at":       m.CreatedAt.UTC(),
 					"algorithm":        ptrStr(m.Algorithm),
@@ -853,7 +871,11 @@ func main() {
 		permEngine,
 		recommendationadapters.NewAuditTraceReader(auditService, auditService),
 	)
-	reporting.RegisterRoutes(mux, reportService, authMiddleware, permEngine)
+	var reportQueue jobs.Service
+	if db.Dialector.Name() == "postgres" {
+		reportQueue = jsvc
+	}
+	reporting.RegisterRoutes(mux, reportService, authMiddleware, permEngine, reportQueue)
 	audit.RegisterRoutes(mux, auditService, authMiddleware, permEngine)
 
 	// Jobs (durable queue)
@@ -910,88 +932,6 @@ func main() {
 			writeJSON(w, http.StatusAccepted, job.ToDTO())
 		}))))
 
-	// POST /api/v1/jobs/report encola una generación de reporte: primero crea
-	// el ReportGenerationJob en app.report_requests (vía QueueOptimizationReport)
-	// y luego encola un job de tipo report:optimization en app.jobs para que el
-	// worker lo procese de forma asíncrona.
-	mux.Handle("POST /api/v1/jobs/report",
-		authMiddleware.Handler(middleware.RequirePermission(permEngine, "reports", "write")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if reportService == nil {
-				writeError(w, http.StatusServiceUnavailable, "REPORTING_UNAVAILABLE", "reporting service not configured (CCO_DATA_DSN missing)")
-				return
-			}
-			ic, ok := iam.IdentityContextFromContext(r.Context())
-			if !ok || ic.ProjectID == nil || *ic.ProjectID == uuid.Nil {
-				writeError(w, http.StatusBadRequest, "PROJECT_REQUIRED", "select an authorized project using X-Project-ID")
-				return
-			}
-			const maxBody = 1 << 20 // 1 MB
-			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
-			var req struct {
-				ResourceUID        string      `json:"resource_uid"`
-				From               string      `json:"from"`
-				To                 string      `json:"to"`
-				Format             string      `json:"format"`
-				IncludeAudit       bool        `json:"include_audit"`
-				IncludeEvidence    bool        `json:"include_evidence"`
-				IncludeRisks       bool        `json:"include_risks"`
-				IncludeMetrics     bool        `json:"include_metrics"`
-				Title              string      `json:"title"`
-				RecommendationUIDs []uuid.UUID `json:"recommendation_uids,omitempty"`
-			}
-			dec := json.NewDecoder(r.Body)
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
-				return
-			}
-			resourceUID, err := uuid.Parse(req.ResourceUID)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid resource_uid")
-				return
-			}
-			from, err := time.Parse(time.RFC3339, req.From)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid from")
-				return
-			}
-			to, err := time.Parse(time.RFC3339, req.To)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid to")
-				return
-			}
-			reportJob, err := reportService.QueueOptimizationReport(r.Context(), reporting.OptimizationReportInput{
-				ProjectID:          *ic.ProjectID,
-				ResourceUID:        resourceUID,
-				From:               from.UTC(),
-				To:                 to.UTC(),
-				Format:             reporting.ReportFormat(req.Format),
-				IncludeAudit:       req.IncludeAudit,
-				IncludeEvidence:    req.IncludeEvidence,
-				IncludeRisks:       req.IncludeRisks,
-				IncludeMetrics:     req.IncludeMetrics,
-				Title:              req.Title,
-				RequestedBy:        ic.UserID,
-				RecommendationUIDs: req.RecommendationUIDs,
-			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "REPORT_QUEUE_FAILED", err.Error())
-				return
-			}
-			payload, _ := json.Marshal(map[string]string{"report_job_uid": reportJob.UID.String()})
-			job, err := jsvc.Enqueue(r.Context(), jobs.EnqueueInput{
-				Type:           "report:optimization",
-				Payload:        payload,
-				OrganizationID: &ic.OrgID,
-				MaxAttempts:    5,
-			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "ENQUEUE_FAILED", err.Error())
-				return
-			}
-			writeJSON(w, http.StatusAccepted, job.ToDTO())
-		}))))
-
 	// POST /api/v1/jobs/analytics encola una operación analítica pesada
 	// (percentiles, feature_snapshot, trends, patterns, capacity, costs,
 	// forecast) para ejecución asíncrona por el worker de jobs.
@@ -1018,8 +958,8 @@ func main() {
 				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "operation, resource_uid, from and to are required")
 				return
 			}
-			_, err := uuid.Parse(req.ResourceUID)
-			if err != nil {
+			resourceID, err := uuid.Parse(req.ResourceUID)
+			if err != nil || resourceID == uuid.Nil {
 				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid resource_uid")
 				return
 			}
@@ -1081,12 +1021,12 @@ func main() {
 				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
 				return
 			}
-			_, err := uuid.Parse(req.ResourceUID)
-			if err != nil {
+			resourceID, err := uuid.Parse(req.ResourceUID)
+			if err != nil || resourceID == uuid.Nil {
 				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid resource_uid")
 				return
 			}
-			if _, err := uuid.Parse(req.PolicyUID); err != nil {
+			if policyID, err := uuid.Parse(req.PolicyUID); err != nil || policyID == uuid.Nil {
 				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid policy_uid")
 				return
 			}
@@ -1345,6 +1285,13 @@ func ptrTime(t *time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+func modelJSON(s *string) json.RawMessage {
+	if s == nil || *s == "null" {
+		return json.RawMessage(`{}`)
+	}
+	return json.RawMessage(*s)
 }
 
 func ptrStr(s *string) string {

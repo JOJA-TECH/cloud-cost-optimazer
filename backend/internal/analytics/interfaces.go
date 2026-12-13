@@ -92,121 +92,121 @@ type MLPort = ai.MLPort
 
 // PercentileResult is one row of feat.percentile_statistic.
 type PercentileResult struct {
-	ResourceUID       uuid.UUID
-	PeriodType        string
-	PeriodStartUTC    time.Time
-	MetricCode        string
-	Percentile        float64
-	Value             *float64
-	Method            string // 'exact_sample' | 'weighted_histogram' | 'not_available'
-	ObservationCount  int
-	SourceGranularity string
-	ComputedAt        time.Time
+	ResourceUID       uuid.UUID `json:"resource_uid"`
+	PeriodType        string    `json:"period_type"`
+	PeriodStartUTC    time.Time `json:"period_start_utc"`
+	MetricCode        string    `json:"metric_code"`
+	Percentile        float64   `json:"percentile"`
+	Value             *float64  `json:"value"`
+	Method            string    `json:"method"` // 'exact_sample' | 'weighted_histogram' | 'not_available'
+	ObservationCount  int       `json:"observation_count"`
+	SourceGranularity string    `json:"source_granularity"`
+	ComputedAt        time.Time `json:"computed_at"`
 }
 
 // TrendResult represents a computed slope/R² over a window.
 type TrendResult struct {
-	ResourceUID       uuid.UUID
-	MetricCode        string
-	WindowStart       time.Time
-	WindowEnd         time.Time
-	Slope             float64 // per hour
-	RSquared          float64
-	RSquaredAvailable bool // false when R² is not backed by a computed result
-	ComputedAt        time.Time
+	ResourceUID       uuid.UUID `json:"resource_uid"`
+	MetricCode        string    `json:"metric_code"`
+	WindowStart       time.Time `json:"window_start"`
+	WindowEnd         time.Time `json:"window_end"`
+	Slope             float64   `json:"slope"` // per hour
+	RSquared          float64   `json:"r_squared"`
+	RSquaredAvailable bool      `json:"r_squared_available"` // false when R² is not backed by a computed result
+	ComputedAt        time.Time `json:"computed_at"`
 }
 
 // WorkloadPattern captures peak hours, frequency/duration of peaks, intensity.
 type WorkloadPattern struct {
-	ResourceUID      uuid.UUID
-	WindowStart      time.Time
-	WindowEnd        time.Time
-	PeakHours        []int    // 0-23
-	PeakFrequency    float64  // peaks per day
-	AvgPeakDuration  float64  // hours
-	IntensityBand    string   // 'low' | 'medium' | 'high'
-	WorkloadRunID    *int64   // if window falls in a controlled run
-	AvailableMetrics []string // distinguishes a measured zero from an unavailable metric
-	ComputedAt       time.Time
+	ResourceUID      uuid.UUID `json:"resource_uid"`
+	WindowStart      time.Time `json:"window_start"`
+	WindowEnd        time.Time `json:"window_end"`
+	PeakHours        []int     `json:"peak_hours"`        // 0-23
+	PeakFrequency    float64   `json:"peak_frequency"`    // peaks per day
+	AvgPeakDuration  float64   `json:"avg_peak_duration"` // hours
+	IntensityBand    string    `json:"intensity_band"`    // 'low' | 'medium' | 'high'
+	WorkloadRunID    *int64    `json:"-"`                 // if window falls in a controlled run
+	AvailableMetrics []string  `json:"available_metrics"` // distinguishes a measured zero from an unavailable metric
+	ComputedAt       time.Time `json:"computed_at"`
 }
 
 // CapacityAnalysis is the capacity evidence for Module 7.
 type CapacityAnalysis struct {
-	ResourceUID       uuid.UUID
-	PeriodType        string
-	PeriodStartUTC    time.Time
-	CurrentVCores     float64
-	HeadroomPct       float64
-	PeakUtilization   float64
-	GrowthRateVCores  float64 // per day
-	RecommendedVCores float64
-	CapacityE         float64 // 0-1 component for DES
-	ComputedAt        time.Time
+	ResourceUID       uuid.UUID `json:"resource_uid"`
+	PeriodType        string    `json:"period_type"`
+	PeriodStartUTC    time.Time `json:"period_start_utc"`
+	CurrentVCores     float64   `json:"current_vcores"`
+	HeadroomPct       float64   `json:"headroom_pct"`
+	PeakUtilization   float64   `json:"peak_utilization"`
+	GrowthRateVCores  float64   `json:"growth_rate_vcores"` // per day
+	RecommendedVCores float64   `json:"recommended_vcores"`
+	CapacityE         float64   `json:"capacity_e"` // 0-1 component for DES
+	ComputedAt        time.Time `json:"computed_at"`
 }
 
 // CostAnalysis is the cost evidence for Module 7.
 type CostAnalysis struct {
-	ResourceUID       uuid.UUID
-	PeriodStartUTC    time.Time
-	PeriodEndUTC      time.Time
-	Currency          string
-	ActualMonthlyCost float64
-	CostPerVCore      float64
-	ProjectedMonthly  float64
-	SavingsVsCurrent  float64
-	CostE             float64 // 0-1 component for DES
-	Available         bool    // false when cost fields contain placeholders
-	ComputedAt        time.Time
+	ResourceUID       uuid.UUID `json:"resource_uid"`
+	PeriodStartUTC    time.Time `json:"period_start_utc"`
+	PeriodEndUTC      time.Time `json:"period_end_utc"`
+	Currency          string    `json:"currency"`
+	ActualMonthlyCost float64   `json:"actual_monthly_cost"`
+	CostPerVCore      float64   `json:"cost_per_vcore"`
+	ProjectedMonthly  float64   `json:"projected_monthly"`
+	SavingsVsCurrent  float64   `json:"savings_vs_current"`
+	CostE             float64   `json:"cost_e"`    // 0-1 component for DES
+	Available         bool      `json:"available"` // false when cost fields contain placeholders
+	ComputedAt        time.Time `json:"computed_at"`
 }
 
 // DESComponents are the three sub-scores for Database Efficiency Score.
 // Module 7 applies weights (v1_equal = 1/3 each).
 type DESComponents struct {
-	ResourceUID    uuid.UUID
-	PeriodType     string
-	PeriodStartUTC time.Time
-	CapacityE      float64
-	CostE          float64
-	PerformanceE   float64
-	WeightsVersion string // 'v1_equal' in Release 1.0
-	ComputedAt     time.Time
+	ResourceUID    uuid.UUID `json:"resource_uid"`
+	PeriodType     string    `json:"period_type"`
+	PeriodStartUTC time.Time `json:"period_start_utc"`
+	CapacityE      float64   `json:"capacity_e"`
+	CostE          float64   `json:"cost_e"`
+	PerformanceE   float64   `json:"performance_e"`
+	WeightsVersion string    `json:"weights_version"` // 'v1_equal' in Release 1.0
+	ComputedAt     time.Time `json:"computed_at"`
 }
 
 // FeatureSnapshotRow is a row from feat.feature_snapshot (wide table).
 type FeatureSnapshotRow struct {
-	ResourceUID        uuid.UUID
-	PeriodType         string
-	PeriodStartUTC     time.Time
-	PeriodEndUTC       time.Time
-	SKUID              *int64
-	ConfigSnapshotID   *int64
-	ComputeModel       string
-	CapacityVCores     float64
-	CPUAvg             float64
-	CPUP50             *float64
-	CPUP95             *float64
-	CPUP99             *float64
-	CPUMax             float64
-	CPUSlope           float64
-	DataIOAvg          float64
-	DataIOP95          *float64
-	LogWriteAvg        float64
-	LogWriteP95        *float64
-	SessionsAvg        float64
-	SessionsP95        *float64
-	WorkersAvg         float64
-	StorageUsedPct     float64
-	StorageUsedBytes   int64
-	StorageGrowthBytes float64
-	IsPeakHour         bool
-	DayOfWeek          int
-	HourOfDay          int
-	WorkloadIntensity  float64
-	WorkloadRunID      *int64
-	DeadlockCount      int
-	LatencyP95Ms       *float64
-	AvailableMetrics   []string // distinguishes measured zeros from missing values
-	ComputedAt         time.Time
+	ResourceUID        uuid.UUID `json:"resource_uid"`
+	PeriodType         string    `json:"period_type"`
+	PeriodStartUTC     time.Time `json:"period_start_utc"`
+	PeriodEndUTC       time.Time `json:"period_end_utc"`
+	SKUID              *int64    `json:"-"`
+	ConfigSnapshotID   *int64    `json:"-"`
+	ComputeModel       string    `json:"compute_model"`
+	CapacityVCores     float64   `json:"capacity_vcores"`
+	CPUAvg             float64   `json:"cpu_avg"`
+	CPUP50             *float64  `json:"cpu_p50"`
+	CPUP95             *float64  `json:"cpu_p95"`
+	CPUP99             *float64  `json:"cpu_p99"`
+	CPUMax             float64   `json:"cpu_max"`
+	CPUSlope           float64   `json:"cpu_slope"`
+	DataIOAvg          float64   `json:"data_io_avg"`
+	DataIOP95          *float64  `json:"data_io_p95"`
+	LogWriteAvg        float64   `json:"log_write_avg"`
+	LogWriteP95        *float64  `json:"log_write_p95"`
+	SessionsAvg        float64   `json:"sessions_avg"`
+	SessionsP95        *float64  `json:"sessions_p95"`
+	WorkersAvg         float64   `json:"workers_avg"`
+	StorageUsedPct     float64   `json:"storage_used_pct"`
+	StorageUsedBytes   int64     `json:"storage_used_bytes"`
+	StorageGrowthBytes float64   `json:"storage_growth_bytes"`
+	IsPeakHour         bool      `json:"is_peak_hour"`
+	DayOfWeek          int       `json:"day_of_week"`
+	HourOfDay          int       `json:"hour_of_day"`
+	WorkloadIntensity  float64   `json:"workload_intensity"`
+	WorkloadRunID      *int64    `json:"-"`
+	DeadlockCount      int       `json:"deadlock_count"`
+	LatencyP95Ms       *float64  `json:"latency_p95_ms"`
+	AvailableMetrics   []string  `json:"available_metrics"` // distinguishes measured zeros from missing values
+	ComputedAt         time.Time `json:"computed_at"`
 }
 
 func (r FeatureSnapshotRow) HasMetric(code string) bool {
@@ -229,19 +229,19 @@ func (p WorkloadPattern) HasMetric(code string) bool {
 
 // TrainingDatasetSpec defines a versioned dataset for ML (ml.training_dataset).
 type TrainingDatasetSpec struct {
-	DatasetID      int64
-	Name           string
-	Version        int
-	ResourceScope  string // 'all' or resource_uid
-	PeriodStartUTC time.Time
-	PeriodEndUTC   time.Time
-	PeriodType     string
-	FeatureCodes   []string
-	TargetColumn   string
-	SplitStrategy  map[string]any // jsonb
-	DatasetHash    string
-	CreatedBy      string
-	CreatedAt      time.Time
+	DatasetID      int64          `json:"dataset_id"`
+	Name           string         `json:"name"`
+	Version        int            `json:"version"`
+	ResourceScope  string         `json:"resource_scope"` // 'all' or resource_uid
+	PeriodStartUTC time.Time      `json:"period_start_utc"`
+	PeriodEndUTC   time.Time      `json:"period_end_utc"`
+	PeriodType     string         `json:"period_type"`
+	FeatureCodes   []string       `json:"feature_codes"`
+	TargetColumn   string         `json:"target_column"`
+	SplitStrategy  map[string]any `json:"split_strategy"` // jsonb
+	DatasetHash    string         `json:"dataset_hash"`
+	CreatedBy      string         `json:"created_by"`
+	CreatedAt      time.Time      `json:"created_at"`
 }
 
 // ForecastRequest is defined in backend/internal/ai; aliased here so existing

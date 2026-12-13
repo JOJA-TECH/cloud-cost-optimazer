@@ -476,6 +476,7 @@ func (s *Service) ProcessJob(ctx context.Context, jobUID uuid.UUID) error {
 		return fmt.Errorf("parse report job parameters: %w", err)
 	}
 	input.RequestedBy = job.RequestedBy
+	input.ProjectID = job.ProjectID
 	_, err = s.runOptimizationReport(ctx, input, job)
 	return err
 }
@@ -1122,11 +1123,8 @@ func queueReportParameters(input OptimizationReportInput) map[string]any {
 		"title":               input.Title,
 		"recommendation_uids": input.RecommendationUIDs,
 	}
-	if input.Parameters != nil {
-		for key, value := range input.Parameters {
-			parameters[key] = value
-		}
-	}
+	// Keep caller metadata separate from validated scope and audit options.
+	parameters["parameters"] = input.Parameters
 	return parameters
 }
 
@@ -1167,6 +1165,8 @@ func parseOptimizationReportInput(parameters map[string]any) (OptimizationReport
 	}
 	if raw, ok := parameters["recommendation_uids"]; ok {
 		switch value := raw.(type) {
+		case []uuid.UUID:
+			input.RecommendationUIDs = value
 		case []any:
 			for _, item := range value {
 				if s, ok := item.(string); ok {
@@ -1181,11 +1181,15 @@ func parseOptimizationReportInput(parameters map[string]any) (OptimizationReport
 			}
 		}
 	}
-	// Parameters que no son campos conocidos del input se devuelven en el mapa.
+	if nested, ok := parameters["parameters"].(map[string]any); ok {
+		input.Parameters = nested
+		return input, nil
+	}
+	// Older queued jobs stored extra parameters at the top level.
 	known := map[string]struct{}{
 		"resource_uid": {}, "period_start": {}, "period_end": {}, "format": {},
 		"include_audit": {}, "include_evidence": {}, "include_risks": {},
-		"include_metrics": {}, "title": {}, "recommendation_uids": {},
+		"include_metrics": {}, "title": {}, "recommendation_uids": {}, "parameters": {},
 	}
 	extra := make(map[string]any)
 	for key, value := range parameters {

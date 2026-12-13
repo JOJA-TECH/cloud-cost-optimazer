@@ -98,8 +98,9 @@ def test_auth_dev_fallback():
 def test_forecast_request(token, resource_uid):
     """Solicitar forecast via Jobs worker (analytics:compute)."""
     print_step("Solicitar forecast via backend (Jobs worker)")
-    from_dt = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    to_dt = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    from_dt = start.isoformat()
+    to_dt = (start + timedelta(hours=1)).isoformat()
 
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     payload = {
@@ -155,7 +156,7 @@ def test_get_forecasts(token, resource_uid):
         data = r.json()
         print(f"  Forecasts encontrados: {len(data) if isinstance(data, list) else 'N/A'}")
         if isinstance(data, list) and len(data) > 0:
-            f = data[0]
+            f = data[-1]
             print(f"  forecast_uid: {f.get('forecast_uid')}")
             print(f"  model_version_id: {f.get('model_version_id')}")
             print(f"  target_metric: {f.get('target_metric')}")
@@ -225,14 +226,18 @@ def main():
 
     # 6. Solicitar forecast
     job_id = test_forecast_request(token, TEST_RESOURCE_UID)
-    if job_id:
-        test_wait_for_job(token, job_id)
+    if not job_id or not test_wait_for_job(token, job_id):
+        return 1
 
     # 7. Consultar forecasts
-    test_get_forecasts(token, TEST_RESOURCE_UID)
+    forecasts = test_get_forecasts(token, TEST_RESOURCE_UID)
+    if not any(f.get("forecast_uid") and f.get("resource_uid") == TEST_RESOURCE_UID
+               and f.get("y_pred") is not None for f in forecasts):
+        return 1
 
     # 8. Listar modelos
-    test_list_models(token)
+    if not test_list_models(token):
+        return 1
 
     print("\n" + "="*70)
     print("PRUEBA E2E COMPLETADA")

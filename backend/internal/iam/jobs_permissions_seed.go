@@ -20,13 +20,14 @@ func SeedJobsPermissions(db *gorm.DB) error {
 	}
 
 	grants := map[string][]string{
-		"platform_admin": {"jobs:read", "jobs:cancel", "acquisitions:run", "acquisitions:read", "analytics:compute"},
+		"platform_admin": {"jobs:read", "jobs:write", "jobs:cancel", "acquisitions:run", "acquisitions:read", "analytics:compute"},
 		"db_admin":       {"jobs:read", "jobs:cancel", "acquisitions:run", "acquisitions:read", "analytics:compute"},
 		"analyst":        {"jobs:read", "acquisitions:read", "analytics:compute"},
 		"viewer":         {"jobs:read", "acquisitions:read"},
 	}
 	descriptions := map[string]string{
 		"jobs:read":         "Consultar estado y listado de jobs duraderos",
+		"jobs:write":        "Encolar jobs genéricos de plataforma",
 		"jobs:cancel":       "Cancelar jobs duraderos en curso o encolados",
 		"acquisitions:run":  "Ejecutar un ciclo de adquisición de telemetría (vía job)",
 		"acquisitions:read": "Consultar runs y estado de adquisición",

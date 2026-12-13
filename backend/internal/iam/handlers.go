@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -183,6 +182,7 @@ func (h *LoginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"expires_at":    pair.ExpiresAt,
 		"user_id":       ic.UserID,
 		"email":         ic.Email,
+		"display_name":  ic.DisplayName,
 		"org_id":        ic.OrgID,
 		"org_role":      ic.OrgRole,
 	})
@@ -434,11 +434,11 @@ func (h *OIDCSessionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Refresh tokens are persisted (hashed) and consumed on rotation by TokenManager.
 type TokenRefreshHandler struct {
 	tokenMgr *TokenManager
-	userRepo UserRepository
+	userRepo IdentityRepository
 }
 
 // NewTokenRefreshHandler creates a TokenRefreshHandler.
-func NewTokenRefreshHandler(tokenMgr *TokenManager, userRepo UserRepository) *TokenRefreshHandler {
+func NewTokenRefreshHandler(tokenMgr *TokenManager, userRepo IdentityRepository) *TokenRefreshHandler {
 	return &TokenRefreshHandler{tokenMgr: tokenMgr, userRepo: userRepo}
 }
 
@@ -470,16 +470,27 @@ func (h *TokenRefreshHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	orgID, _ := uuid.Parse(os.Getenv("CCO_DEFAULT_ORG_ID"))
-	orgRole := "viewer"
-	if orgID != uuid.Nil {
-		orgRole = "admin"
+	if user.Status != "active" {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "inactive user")
+		return
+	}
+	resolver := NewMembershipResolver(h.userRepo)
+	orgID, orgRole, err := resolver.DefaultOrg(r.Context(), userID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REFRESH_FAILED", "cannot load memberships")
+		return
+	}
+	roles, err := resolver.SystemRoles(r.Context(), userID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REFRESH_FAILED", "cannot load roles")
+		return
 	}
 	ic := IdentityContext{
 		UserID:         user.ID,
 		Email:          user.Email,
 		DisplayName:    user.DisplayName,
 		AuthMethod:     "refresh_token",
+		SystemRoles:    roles,
 		OrgID:          orgID,
 		OrgRole:        orgRole,
 		RequestID:      uuid.New().String(),

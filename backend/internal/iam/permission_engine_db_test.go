@@ -10,6 +10,38 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+func TestJobsGrantsOnFreshDatabase(t *testing.T) {
+	db, err := database.Open(database.Config{Driver: database.DriverSQLite, DSN: "file:job_grants?mode=memory&cache=shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := iam.SeedSystemRoles(db); err != nil {
+			t.Fatal(err)
+		}
+		if err := iam.SeedJobsPermissions(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	engine := iam.NewPermissionEngine(db)
+	for _, tc := range []struct {
+		role, action string
+		want         bool
+	}{
+		{"db_admin", "cancel", true}, {"db_admin", "write", false},
+		{"platform_admin", "write", true}, {"analyst", "cancel", false},
+		{"viewer", "read", true}, {"viewer", "cancel", false},
+	} {
+		ic := iam.IdentityContext{SystemRoles: []string{tc.role}}
+		if ok, err := engine.Can(context.Background(), ic, "jobs", tc.action); err != nil || ok != tc.want {
+			t.Errorf("%s jobs:%s = %v, %v", tc.role, tc.action, ok, err)
+		}
+	}
+}
+
 // TestPermissionEngineLoadsRolesFromDB verifies the engine honors a role that
 // exists only in the DB and falls back to the static map without a DB.
 func TestPermissionEngineLoadsRolesFromDB(t *testing.T) {
