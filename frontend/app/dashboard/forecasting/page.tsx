@@ -27,11 +27,11 @@ export default function ForecastingPage() {
   const [forecastResult, setForecastResult] = useState<ServiceResult<ForecastResponse[]>>({ data: null, source: null, status: 'loading', error: null })
 
   const forecastSeries: ForecastPoint[] = (forecastResult.data ?? []).map((point) => ({
-    t: new Date(point.PeriodStartUTC).toLocaleString('en-US'),
+    t: new Date(point.period_start_utc).toLocaleString('en-US'),
     observed: null,
-    forecast: point.YPred,
-    lower: point.YLower,
-    upper: point.YUpper,
+    forecast: point.y_pred,
+    lower: point.y_lower,
+    upper: point.y_upper,
   }))
   const latestForecast = forecastResult.data?.at(-1)
 
@@ -60,7 +60,7 @@ export default function ForecastingPage() {
         description="Projected workload with an uncertainty band. Observed and forecast data are treated differently — a forecast is never presented as a certainty."
         actions={
           <div className="flex items-center gap-2">
-            <Badge variant="neutral">Horizon: {latestForecast ? `${latestForecast.HorizonSteps} ${latestForecast.StepUnit}` : '—'}</Badge>
+            <Badge variant="neutral">Horizon: {latestForecast ? `${latestForecast.horizon_steps} ${latestForecast.step_unit}` : '—'}</Badge>
             <Badge variant="outline" className="text-[9px]">{forecastResult.source}</Badge>
           </div>
         }
@@ -97,11 +97,11 @@ export default function ForecastingPage() {
               <ul className="space-y-3 text-sm">
                 <li className="flex items-start gap-2">
                   <Info className="mt-0.5 size-4 shrink-0 text-primary" />
-                  <span className="text-muted-foreground">Target metric: {latestForecast?.TargetMetric}</span>
+                  <span className="text-muted-foreground">Target metric: {latestForecast?.target_metric}</span>
                 </li>
                 <li className="flex items-start gap-2">
                   <Info className="mt-0.5 size-4 shrink-0 text-success" />
-                  <span className="text-muted-foreground">Model version: {latestForecast?.ModelVersionID ?? 'Not specified'}</span>
+                  <span className="text-muted-foreground">Model version: {latestForecast?.model_version_id ?? 'Not specified'}</span>
                 </li>
               </ul>
             </Panel>

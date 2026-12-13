@@ -13,6 +13,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { getProjectId, setProjectId } from '@/lib/auth'
 import {
   generateOptimizationReport,
   queueOptimizationReport,
@@ -21,6 +22,7 @@ import {
   downloadReportArtifact,
   getSelectedResourceUid,
   getTimeRange,
+  getResourceProjects,
   type ReportRequest,
 } from '@/lib/api-services'
 
@@ -47,6 +49,8 @@ const formatOptions: Array<{ value: ReportFormat; label: string }> = [
 
 export default function ReportsPage() {
   const [resourceUid, setResourceUid] = useState<string | null>(null)
+  const [projects, setProjects] = useState<string[]>([])
+  const [project, setProject] = useState('')
   const [timeRange, setTimeRangeState] = useState<{ from: string; to: string } | null>(null)
   const [format, setFormat] = useState<ReportFormat>('json')
   const [title, setTitle] = useState('')
@@ -64,6 +68,21 @@ export default function ReportsPage() {
     const range = getTimeRange()
     setResourceUid(uid)
     setTimeRangeState(range)
+    if (!uid) return
+    let active = true
+    getResourceProjects(uid).then(({ data, error }) => {
+      if (!active) return
+      if (!data?.length) {
+        setError(error && error !== 'no_data' ? error : 'This resource has no project binding.')
+        return
+      }
+      const saved = getProjectId()
+      const selected = saved && data.includes(saved) ? saved : data.length === 1 ? data[0] : ''
+      setProjects(data)
+      setProject(selected)
+      setProjectId(selected)
+    })
+    return () => { active = false }
   }, [])
 
   async function refreshStatuses() {
@@ -263,6 +282,20 @@ export default function ReportsPage() {
       ) : (
         <>
           <Panel title="Generate optimization report" className="mb-4" action={<Badge variant="outline" className="text-[9px]">backend</Badge>}>
+            <label className="mb-4 flex flex-col gap-1 text-sm">
+              Project
+              <select className="rounded-md border bg-background p-2" value={project} disabled={generating}
+                onChange={event => {
+                  setProject(event.target.value)
+                  setProjectId(event.target.value)
+                  setReports([])
+                  setError(null)
+                }}>
+                <option value="">Select a project</option>
+                {projects.map(id => <option key={id} value={id}>{id}</option>)}
+              </select>
+            </label>
+            {!timeRange && <p>Select a time period to generate reports.</p>}
             <form onSubmit={handleGenerateReport} className="space-y-4">
               <div className="grid gap-4 md:grid-cols-3">
                 <div className="flex flex-col">
@@ -288,7 +321,7 @@ export default function ReportsPage() {
                   />
                 </div>
                 <div className="flex flex-col items-end">
-                  <Button type="submit" disabled={generating} className="w-full">
+                  <Button type="submit" disabled={generating || !project || !timeRange} className="w-full">
                     {generating ? 'Generating...' : 'Generate report (synchronous)'}
                   </Button>
                 </div>
@@ -338,7 +371,7 @@ export default function ReportsPage() {
               <Button
                 type="submit"
                 variant="outline"
-                disabled={generating}
+                disabled={generating || !project || !timeRange}
                 className="w-full"
               >
                 {generating ? 'Queuing...' : 'Queue report as a job (asynchronous)'}

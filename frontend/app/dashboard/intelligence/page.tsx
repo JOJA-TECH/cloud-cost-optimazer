@@ -240,18 +240,18 @@ export default function IntelligencePage() {
         <Panel title="Calculated evidence" description="Values and methods come from analytics; missing fields are not estimated locally.">
           {!workspace ? <Loading /> : (
             <div className="space-y-3">
-              <EvidenceRow label="Average CPU (latest snapshot)" value={formatPercent(latest(workspace.snapshots)?.CPUAvg)} />
-              <EvidenceRow label="Maximum observed CPU" value={formatPercent(latest(workspace.snapshots)?.CPUMax)} />
-              <EvidenceRow label="Capacity headroom" value={formatPercent(workspace.capacity?.HeadroomPct)} />
-              <EvidenceRow label="Peak utilization" value={formatPercent(workspace.capacity?.PeakUtilization)} />
-              <EvidenceRow label="Observed monthly cost" value={money(workspace.costs?.ActualMonthlyCost, workspace.costs?.Currency)} />
-              <EvidenceRow label="Monthly projection" value={money(workspace.costs?.ProjectedMonthly, workspace.costs?.Currency)} />
-              <EvidenceRow label="DES · capacity" value={formatNumber(workspace.des?.CapacityE)} />
-              <EvidenceRow label="DES · cost" value={formatNumber(workspace.des?.CostE)} />
-              <EvidenceRow label="DES · performance" value={formatNumber(workspace.des?.PerformanceE)} />
-              <EvidenceRow label="Workload pattern" value={workspace.workload?.IntensityBand ?? 'No evidence'} />
-              <EvidenceRow label="Available trends" value={workspace.trends.map((trend) => `${trend.MetricCode ?? 'metric'}: ${formatNumber(trend.Slope)}/h`).join(' · ') || 'No evidence'} />
-              <EvidenceRow label="Last calculation" value={latest(workspace.snapshots)?.ComputedAt ? new Date(latest(workspace.snapshots)!.ComputedAt!).toLocaleString('en-US') : 'Not calculated'} />
+              <EvidenceRow label="Average CPU (latest snapshot)" value={formatPercent(latest(workspace.snapshots)?.cpu_avg)} />
+              <EvidenceRow label="Maximum observed CPU" value={formatPercent(latest(workspace.snapshots)?.cpu_max)} />
+              <EvidenceRow label="Capacity headroom" value={formatPercent(workspace.capacity?.headroom_pct)} />
+              <EvidenceRow label="Peak utilization" value={formatPercent(workspace.capacity?.peak_utilization)} />
+              <EvidenceRow label="Observed monthly cost" value={workspace.costs?.available ? money(workspace.costs.actual_monthly_cost, workspace.costs.currency) : 'No evidence'} />
+              <EvidenceRow label="Monthly projection" value={workspace.costs?.available ? money(workspace.costs.projected_monthly, workspace.costs.currency) : 'No evidence'} />
+              <EvidenceRow label="DES · capacity" value={formatNumber(workspace.des?.capacity_e)} />
+              <EvidenceRow label="DES · cost" value={formatNumber(workspace.des?.cost_e)} />
+              <EvidenceRow label="DES · performance" value={formatNumber(workspace.des?.performance_e)} />
+              <EvidenceRow label="Workload pattern" value={workspace.workload?.intensity_band ?? 'No evidence'} />
+              <EvidenceRow label="Available trends" value={workspace.trends.map((trend) => `${trend.metric_code ?? 'metric'}: ${formatNumber(trend.slope)}/h`).join(' · ') || 'No evidence'} />
+              <EvidenceRow label="Last calculation" value={latest(workspace.snapshots)?.computed_at ? new Date(latest(workspace.snapshots)!.computed_at!).toLocaleString('en-US') : 'Not calculated'} />
             </div>
           )}
         </Panel>
@@ -259,7 +259,7 @@ export default function IntelligencePage() {
         <Panel title="Forecast" description="Optional; must come from the ML provider connected to analytics.MLPort.">
           {!workspace ? <Loading /> : workspace.forecasts.length > 0 ? (
             <div className="space-y-2">
-              {workspace.forecasts.slice(0, 5).map((forecast) => <EvidenceRow key={forecast.ForecastUID ?? `${forecast.PeriodStartUTC}-${forecast.TargetMetric}`} label={`${forecast.TargetMetric ?? 'metric'} · ${forecast.StepUnit ?? ''}`} value={`${formatNumber(forecast.YPred)}${forecast.YLower == null || forecast.YUpper == null ? '' : ` (${formatNumber(forecast.YLower)}–${formatNumber(forecast.YUpper)})`}`} />)}
+              {workspace.forecasts.slice(0, 5).map((forecast) => <EvidenceRow key={forecast.forecast_uid ?? `${forecast.period_start_utc}-${forecast.target_metric}`} label={`${forecast.target_metric ?? 'metric'} · ${forecast.step_unit ?? ''}`} value={`${formatNumber(forecast.y_pred)}${forecast.y_lower == null || forecast.y_upper == null ? '' : ` (${formatNumber(forecast.y_lower)}–${formatNumber(forecast.y_upper)})`}`} />)}
             </div>
           ) : (
             <div className="flex gap-2 rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
@@ -336,12 +336,12 @@ export default function IntelligencePage() {
 }
 
 function percentileValue(rows: AnalyticsWorkspace['cpuPercentiles'], target: number): number | null {
-  const exact = rows.find((row) => Math.abs((row.Percentile ?? -1) - target) < 0.0001 && row.Value != null)
-  return exact?.Value ?? null
+  const exact = rows.find((row) => Math.abs((row.percentile ?? -1) - target) < 0.0001 && row.value != null)
+  return exact?.value ?? null
 }
 
 function latest(rows: AnalyticsWorkspace['snapshots']) {
-  return rows.reduce((current, row) => !current || (row.PeriodStartUTC ?? '') > (current.PeriodStartUTC ?? '') ? row : current, undefined as AnalyticsWorkspace['snapshots'][number] | undefined)
+  return rows.reduce((current, row) => !current || (row.period_start_utc ?? '') > (current.period_start_utc ?? '') ? row : current, undefined as AnalyticsWorkspace['snapshots'][number] | undefined)
 }
 
 function formatPercent(value?: number | null) {
@@ -375,7 +375,7 @@ function Notice({ kind, text }: { kind: 'error' | 'warning'; text: string }) {
 
 function RecommendationCard({ recommendation }: { recommendation: BackendRecommendation }) {
   const saving = recommendation.estimated_saving
-  const configValue = (config: Record<string, unknown>) => String(config.SKUName ?? config.sku_name ?? config.ComputeModel ?? config.compute_model ?? 'Configuration unavailable')
+  const configValue = (config: Record<string, unknown>) => String(config.SKUName ?? config.sku_name ?? config.compute_model ?? config.compute_model ?? 'Configuration unavailable')
   return (
     <div className="mt-4 rounded-lg border border-border bg-background p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">

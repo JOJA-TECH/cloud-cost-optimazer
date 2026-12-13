@@ -1,114 +1,16 @@
 import { apiJson } from './api'
 
-export interface AnalyticsSnapshot {
-  ResourceUID?: string
-  PeriodType?: string
-  PeriodStartUTC?: string
-  PeriodEndUTC?: string
-  CPUAvg?: number
-  CPUP50?: number | null
-  CPUP95?: number | null
-  CPUP99?: number | null
-  CPUMax?: number
-  DataIOAvg?: number
-  DataIOP95?: number | null
-  LogWriteAvg?: number
-  LogWriteP95?: number | null
-  StorageUsedPct?: number
-  StorageUsedBytes?: number
-  StorageGrowthBytes?: number
-  IsPeakHour?: boolean
-  WorkloadIntensity?: number
-  AvailableMetrics?: string[]
-  ComputedAt?: string
-}
-
-export interface PercentileEvidence {
-  ResourceUID?: string
-  PeriodType?: string
-  PeriodStartUTC?: string
-  MetricCode?: string
-  Percentile?: number
-  Value?: number | null
-  Method?: string
-  ObservationCount?: number
-  SourceGranularity?: string
-  ComputedAt?: string
-}
-
-export interface TrendEvidence {
-  ResourceUID?: string
-  MetricCode?: string
-  WindowStart?: string
-  WindowEnd?: string
-  Slope?: number
-  RSquared?: number
-  RSquaredAvailable?: boolean
-  ComputedAt?: string
-}
-
-export interface WorkloadEvidence {
-  ResourceUID?: string
-  WindowStart?: string
-  WindowEnd?: string
-  PeakHours?: number[]
-  PeakFrequency?: number
-  AvgPeakDuration?: number
-  IntensityBand?: string
-  AvailableMetrics?: string[]
-  ComputedAt?: string
-}
-
-export interface CapacityEvidence {
-  ResourceUID?: string
-  PeriodType?: string
-  PeriodStartUTC?: string
-  CurrentVCores?: number
-  HeadroomPct?: number
-  PeakUtilization?: number
-  GrowthRateVCores?: number
-  RecommendedVCores?: number
-  CapacityE?: number
-  ComputedAt?: string
-}
-
-export interface CostEvidence {
-  ResourceUID?: string
-  PeriodStartUTC?: string
-  PeriodEndUTC?: string
-  Currency?: string
-  ActualMonthlyCost?: number
-  CostPerVCore?: number
-  ProjectedMonthly?: number
-  SavingsVsCurrent?: number
-  CostE?: number
-  Available?: boolean
-  ComputedAt?: string
-}
-
-export interface DESEvidence {
-  ResourceUID?: string
-  PeriodType?: string
-  PeriodStartUTC?: string
-  CapacityE?: number
-  CostE?: number
-  PerformanceE?: number
-  WeightsVersion?: string
-  ComputedAt?: string
-}
-
-export interface ForecastEvidence {
-  ForecastUID?: string
-  TargetMetric?: string
-  HorizonSteps?: number
-  StepUnit?: string
-  PeriodStartUTC?: string
-  YPred?: number
-  YLower?: number | null
-  YUpper?: number | null
-  Alpha?: number
-  GeneratedAt?: string
-}
+import type {
+  FeatureSnapshotRow as AnalyticsSnapshot,
+  PercentileResult as PercentileEvidence,
+  TrendResult as TrendEvidence,
+  WorkloadPattern as WorkloadEvidence,
+  CapacityAnalysis as CapacityEvidence,
+  CostAnalysis as CostEvidence,
+  DESComponents as DESEvidence,
+  ForecastResponse as ForecastEvidence,
+} from './analytics-types'
+export type { AnalyticsSnapshot, PercentileEvidence, TrendEvidence, WorkloadEvidence, CapacityEvidence, CostEvidence, DESEvidence, ForecastEvidence }
 
 export interface BackendRecommendation {
   recommendation_uid: string

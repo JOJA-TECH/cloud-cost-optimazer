@@ -52,15 +52,8 @@ export default function OverviewPage() {
   const [perfSeriesResult, setPerfSeriesResult] = useState<DataResult<PerfPoint[]>>({ data: null, source: null, status: 'loading', error: null })
   const [dataQualityResult, setDataQualityResult] = useState<DataResult<any>>({ data: null, source: null, status: 'loading', error: null })
   const [recResult, setRecResult] = useState<DataResult<RecommendationItem>>({ data: null, source: null, status: 'loading', error: null })
-  const [resourceUid, setResourceUid] = useState<string | null>(null)
-  const [timeRange, setTimeRangeState] = useState<{ from: string; to: string } | null>(null)
-
-  useEffect(() => {
-    const uid = getSelectedResourceUid()
-    const range = getTimeRange()
-    setResourceUid(uid)
-    setTimeRangeState(range)
-  }, [])
+  const [resourceUid] = useState(getSelectedResourceUid)
+  const [timeRange] = useState(getTimeRange)
 
   useEffect(() => {
     if (!resourceUid || !timeRange) {

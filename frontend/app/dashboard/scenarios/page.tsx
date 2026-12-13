@@ -9,6 +9,8 @@ import { Button } from '@/components/ui/button'
 import { Bars } from '@/components/charts'
 import { cn } from '@/lib/utils'
 import { isDemoMode } from '@/lib/demo-mode'
+import { apiJson } from '@/lib/api'
+import type { OptimizationPolicy } from '@/lib/ai-services'
 import { getScenarios, getPersistedScenarios, evaluateRecommendations, getSelectedResourceUid } from '@/lib/api-services'
 import type { ScenarioItem, PersistedScenario, ServiceResult } from '@/lib/api-services'
 
@@ -36,7 +38,9 @@ export default function ScenariosPage() {
   const [selected, setSelected] = useState('a')
   const [resourceUid, setResourceUid] = useState<string | null>(null)
   const [simulating, setSimulating] = useState(false)
-  const [simulateResult, setSimulateResult] = useState<any>(null)
+  const [policies, setPolicies] = useState<OptimizationPolicy[]>([])
+  const [policyUid, setPolicyUid] = useState('')
+  const [simulateResult, setSimulateResult] = useState<string | null>(null)
   const [scenariosSource, setScenariosSource] = useState<'mock' | 'backend' | null>(null)
   const [scenariosStatus, setScenariosStatus] = useState<'loading' | 'ready' | 'empty' | 'error'>('loading')
   const [demoMode, setDemoModeState] = useState<boolean | null>(null)
@@ -63,28 +67,31 @@ export default function ScenariosPage() {
       return
     }
     getPersistedScenarios(resourceUid).then(setRealResult)
+    apiJson<{ items: OptimizationPolicy[] }>('/api/v1/recommendations/policies?enabled_only=true')
+      .then(({ items }) => setPolicies(items.filter(policy => policy.enabled)))
+      .catch(error => setSimulateResult(error.message))
   }, [demoMode, resourceUid])
 
   async function handleSimulate() {
-    if (!resourceUid) return
+    if (!resourceUid || !policyUid || demoMode !== false) return
     setSimulating(true)
     setSimulateResult(null)
     try {
       const result = await evaluateRecommendations(
         resourceUid,
-        null,
+        policyUid,
         30,
         '',
         '',
         'USD'
       )
-      if (result.source === 'backend') {
-        setSimulateResult(result.data)
+      if (result.data) {
+        setSimulateResult(`${result.data.state} · ${result.data.candidates.length} candidates · ${result.data.evidence_count} evidence items`)
       } else {
-        setSimulateResult({ error: result.error || 'Evaluation failed' })
+        setSimulateResult(result.error || 'Evaluation failed')
       }
     } catch {
-      // Error handled by tryBackend
+      setSimulateResult('Evaluation failed')
     } finally {
       setSimulating(false)
     }
@@ -94,6 +101,22 @@ export default function ScenariosPage() {
     return (
       <div>
         <PageHeader title="Scenario analysis" description="Persisted candidates and simulations for the selected resource. Missing values are never inferred." />
+        {resourceUid && (
+          <Panel title="Evaluate without saving" className="mb-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <select aria-label="Enabled policy" className="rounded-md border bg-background p-2 text-sm"
+                disabled={simulating} value={policyUid} onChange={e => { setPolicyUid(e.target.value); setSimulateResult(null) }}>
+                <option value="">Select an enabled policy</option>
+                {policies.map(p => <option key={p.policy_uid} value={p.policy_uid}>{p.name} · v{p.version}</option>)}
+              </select>
+              <Button size="sm" onClick={handleSimulate} disabled={!policyUid || simulating}>
+                <Play /> {simulating ? 'Evaluating...' : 'Evaluate'}
+              </Button>
+              <Link className="text-sm underline" href="/dashboard/intelligence">Manage policies</Link>
+            </div>
+            {simulateResult && <p role="status" className="mt-3 text-sm">{simulateResult}</p>}
+          </Panel>
+        )}
         {realResult.status !== 'ready' || !realResult.data?.length ? (
           <Panel>
             <p className="text-sm text-muted-foreground">
@@ -142,14 +165,6 @@ export default function ScenariosPage() {
             {scenariosStatus === 'loading' ? 'Loading scenarios...' : scenariosStatus === 'error'
               ? 'Could not retrieve scenarios.' : 'No evaluated scenarios available. The backend does not expose a scenario query for this view.'}
           </p>
-          {scenariosStatus !== 'loading' && resourceUid && !isDemoMode() && (
-            <div className="mt-3">
-              <Button size="sm" variant="outline" onClick={handleSimulate} disabled={simulating}>
-                {simulating ? 'Evaluating...' : 'Request backend evaluation'}
-              </Button>
-              {simulateResult && <pre className="mt-3 overflow-x-auto text-xs">{JSON.stringify(simulateResult, null, 2)}</pre>}
-            </div>
-          )}
         </Panel>
       </div>
     )
@@ -258,28 +273,13 @@ export default function ScenariosPage() {
                     Review recommendation
                     <ArrowRight />
                   </Button>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={handleSimulate}
-                      disabled={!resourceUid || simulating}
-                      className={!resourceUid || simulating ? 'opacity-50 cursor-not-allowed' : ''}
-                    >
-                      {simulating ? 'Simulating...' : <><Play /> Simulate</>}
-                    </Button>
+                  <div className="grid gap-2">
                     <Button size="sm" variant="outline" nativeButton={false} render={<Link href="/dashboard/recommendations" />}>
                       <FileSearch />
                       Evidence
                     </Button>
                   </div>
                 </div>
-                {simulateResult && (
-                  <div className="mt-3 rounded-lg border border-border bg-background p-3 text-xs">
-                    <p className="text-[10px] font-semibold text-muted-foreground">Evaluation result</p>
-                    <pre className="text-[10px] text-muted-foreground break-all">{JSON.stringify(simulateResult, null, 2)}</pre>
-                  </div>
-                )}
               </div>
             )
           })()}

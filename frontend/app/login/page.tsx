@@ -25,10 +25,9 @@ function LoginForm() {
     setError('')
     try {
       await login(email, password)
-      router.push('/dashboard')
+      router.replace('/dashboard')
     } catch (err: any) {
       setError(err.message || 'Invalid credentials')
-    } finally {
       setLoading(false)
     }
   }

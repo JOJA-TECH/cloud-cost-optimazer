@@ -21,7 +21,7 @@ import { LogoMark } from '@/components/logo'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import {
-  getDashboardResource,
+  getResourceDetails,
   getCloudAccounts,
   getCloudResources,
   setSelectedResourceUid,
@@ -42,14 +42,14 @@ const DEFAULT_TIME_RANGE: { from: string; to: string } = {
 }
 
 export function DashboardShell({ children }: { children: React.ReactNode }) {
-  const { token, logout } = useAuth()
+  const { isAuthenticated, userName, userEmail } = useAuth()
   const router = useRouter()
   const pathname = usePathname()
   const [collapsed, setCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
   const [resource, setResource] = useState<DashboardResource | null>(null)
-  const [userName, setUserName] = useState<string | null>(null)
-  const [userEmail, setUserEmail] = useState<string | null>(null)
+  const [ready, setReady] = useState(false)
+  const [revision, setRevision] = useState(0)
   const [accounts, setAccounts] = useState<CloudAccount[]>([])
   const [cloudResources, setCloudResourcesState] = useState<CloudResource[]>([])
   const [resourceDropdownOpen, setResourceDropdownOpen] = useState(false)
@@ -57,101 +57,68 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   const [demo, setDemo] = useState(false)
 
   useEffect(() => {
+    if (!isAuthenticated) {
+      router.replace('/login')
+      return
+    }
+    let active = true
     const enabled = isDemoMode()
     setDemo(enabled)
     const savedRange = getTimeRange()
     if (savedRange) setTimeRangeState(savedRange)
     else {
       setTimeRange(DEFAULT_TIME_RANGE.from, DEFAULT_TIME_RANGE.to)
-      window.location.reload()
     }
     if (enabled) {
       setResource({ ...demoResource, resource_uid: 'demo-resource' })
-    }
-  }, [])
-
-  // Verificar autenticación: si no hay token, redirigir al login
-  useEffect(() => {
-    if (!token) {
-      if (typeof window !== 'undefined') {
-        window.location.href = '/login'
-      }
+      setReady(true)
       return
     }
-  }, [token])
 
-  // Cargar cuentas y recursos al montar y en cada cambio de ruta
-  useEffect(() => {
-    if (!token) {
-      router.push('/login')
-      return
-    }
-    if (!isDemoMode()) loadAccountsAndResources()
-    if (typeof window !== 'undefined') {
-      setUserName(sessionStorage.getItem('cco_user_name') ?? null)
-      setUserEmail(sessionStorage.getItem('cco_user_email') ?? null)
-    }
-  }, [token, router, pathname])
-
-  // Escuchar popstate (botón atrás/adelante del navegador)
-  useEffect(() => {
-    const handlePopState = () => {
-      if (!token) {
-        router.push('/login')
-        return
-      }
-      if (typeof window !== 'undefined') {
-        setUserName(sessionStorage.getItem('cco_user_name') ?? null)
-        setUserEmail(sessionStorage.getItem('cco_user_email') ?? null)
-      }
-    }
-    window.addEventListener('popstate', handlePopState)
-    return () => window.removeEventListener('popstate', handlePopState)
-  }, [token, router])
-
-  async function loadAccountsAndResources() {
-    try {
-      const accountsResult = await getCloudAccounts()
-      const accts = accountsResult.data ?? []
+    async function initialize() {
+      const accts = (await getCloudAccounts()).data ?? []
+      if (!active || !accts.length) return
       setAccounts(accts)
-      if (accts.length > 0) {
-        const resourcesResult = await getCloudResources(accts[0].cloud_account_id)
-        const res = resourcesResult.data ?? []
-        setCloudResourcesState(res)
-        if (res.length > 0) {
-          const currentUid = getSelectedResourceUid()
-          const selected = res.find((r) => r.resource_uid === currentUid) ?? res[0]
-          setSelectedResourceUid(selected.resource_uid)
-          const dashboardRes = await getDashboardResource(accts[0].cloud_account_id)
-          setResource(dashboardRes.data)
-          if (currentUid !== selected.resource_uid) window.location.reload()
-        }
-      }
-    } catch {
-      setResource(null)
-      setCloudResourcesState([])
-      setAccounts([])
+      const resources = (await getCloudResources(accts[0].cloud_account_id)).data ?? []
+      if (!active || !resources.length) return
+      setCloudResourcesState(resources)
+      const uid = getSelectedResourceUid()
+      const selected = resources.find(r => r.resource_uid === uid) ?? resources[0]
+      setSelectedResourceUid(selected.resource_uid)
     }
-  }
+    void initialize().finally(() => {
+      if (active) setReady(true)
+    })
+    return () => { active = false }
+  }, [isAuthenticated, router])
+
+  const selectedUid = getSelectedResourceUid()
+  useEffect(() => {
+    const selected = cloudResources.find(r => r.resource_uid === selectedUid)
+    if (!selected || demo) return
+    let active = true
+    void getResourceDetails(selected).then(result => {
+      if (active) setResource(result.data)
+    })
+    return () => { active = false }
+  }, [cloudResources, selectedUid, demo])
 
   function handleResourceChange(uid: string) {
     setSelectedResourceUid(uid)
-    const selected = cloudResources.find((r) => r.resource_uid === uid)
-    if (selected) {
-      setResource(null)
-      void getDashboardResource(accounts[0]?.cloud_account_id).then((result) => setResource(result.data))
-    }
     setResourceDropdownOpen(false)
-    window.location.reload()
+    if (uid !== selectedUid) {
+      setResource(null)
+      setRevision(v => v + 1)
+    }
   }
 
   function handleTimeRangeChange(from: string, to: string) {
     setTimeRange(from, to)
     setTimeRangeState({ from, to })
-    window.location.reload()
+    setRevision(v => v + 1)
   }
 
-  if (!token) return null
+  if (!isAuthenticated) return null
 
   return (
     <div className="flex min-h-screen bg-background">
@@ -195,7 +162,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           userName={userName ?? 'User'}
           accounts={accounts}
           cloudResources={cloudResources}
-          selectedResourceUid={getSelectedResourceUid() ?? ''}
+          selectedResourceUid={selectedUid ?? ''}
           timeRange={timeRange}
           onResourceChange={handleResourceChange}
           onTimeRangeChange={handleTimeRangeChange}
@@ -219,7 +186,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
               {demo ? 'Exit demo' : 'Enable demo'}
             </button>
           </div>
-          {children}
+          {ready ? <div key={revision}>{children}</div> : <p role="status">Loading dashboard…</p>}
         </main>
         <MobileTabBar pathname={pathname} />
       </div>

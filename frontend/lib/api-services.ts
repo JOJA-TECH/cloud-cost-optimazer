@@ -1,4 +1,6 @@
-import { apiFetch, apiJson } from './api'
+import type { PercentileResult, TrendResult, WorkloadPattern, CapacityAnalysis, CostAnalysis, DESComponents, ForecastResponse } from './analytics-types'
+export type { PercentileResult, TrendResult, WorkloadPattern, CapacityAnalysis, CostAnalysis, DESComponents, ForecastResponse }
+import { apiError, apiFetch, apiJson } from './api'
 import { isDemoMode } from './demo-mode'
 import {
   kpis,
@@ -252,6 +254,13 @@ export async function getCloudAccounts(): Promise<ServiceResult<CloudAccount[]>>
   return tryBackend(() => apiJson<CloudAccount[]>('/api/v1/cloud-accounts'))
 }
 
+export function getResourceProjects(uid: string) {
+  return tryBackend(async () => {
+    const bindings = await apiJson<{ data_resource_uid: string; project_id: string }[]>('/api/v1/resource-bindings')
+    return [...new Set(bindings.filter(b => b.data_resource_uid === uid).map(b => b.project_id))]
+  })
+}
+
 export async function getCloudResources(
   cloudAccountId?: string | null
 ): Promise<ServiceResult<CloudResource[]>> {
@@ -295,9 +304,12 @@ export async function getDashboardResource(cloudAccountId?: string): Promise<Ser
   }
 
   const r = cloudResourcesRes.data.find(item => item.resource_uid === getSelectedResourceUid()) ?? cloudResourcesRes.data[0]
-  const resourceUID = r.resource_uid
-  setSelectedResourceUid(resourceUID)
+  setSelectedResourceUid(r.resource_uid)
+  return getResourceDetails(r)
+}
 
+export async function getResourceDetails(r: CloudResource): Promise<ServiceResult<DashboardResource>> {
+  const resourceUID = r.resource_uid
   const configRes = await getConfigSnapshots(resourceUID)
   const latestSnapshot = configRes.source === 'backend' && configRes.data ? configRes.data[0] : null
 
@@ -371,88 +383,20 @@ export async function getConfigSnapshots(
 // Analytics (requieren CCO_DATA_DSN)
 // ─────────────────────────────────────────────────────────────────────────────
 
-export interface PercentileResult {
-  PeriodStartUTC: string
-  Percentile: number
-  Value: number | null
-  Method: string
-}
-
-export interface TrendResult {
-  timestamp_utc: string
-  cpu_slope: number
-  storage_growth: number
-}
-
-export interface WorkloadPattern {
-  PeakHours: number[]
-  PeakFrequency: number
-  AvgPeakDuration: number
-  IntensityBand: string
-  AvailableMetrics: string[]
-}
-
-export interface CapacityAnalysis {
-  resource_uid: string
-  period_type: string
-  period_start: string
-  headroom_pct: number
-  peak_utilization_pct: number
-  growth_rate_pct: number
-  recommended_vcores: number
-  feasible: boolean
-}
-
-export interface CostAnalysis {
-  ActualMonthlyCost: number
-  ProjectedMonthly: number
-  SavingsVsCurrent: number
-  Available: boolean
-}
-
-export interface DESComponents {
-  resource_uid: string
-  period_type: string
-  period_start: string
-  capacity_e: number
-  cost_e: number
-  performance_e: number
-}
-
-export interface ForecastResponse {
-  ForecastUID: string
-  ModelVersionID: number | null
-  ResourceUID: string
-  TargetMetric: string
-  HorizonSteps: number
-  StepUnit: string
-  PeriodStartUTC: string
-  YPred: number
-  YLower: number | null
-  YUpper: number | null
-  Alpha: number
-  GeneratedAt: string
-}
-
-export interface AnalyticsJob {
-  job_uid: string
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
-  created_at: string
-  completed_at: string | null
-  error: string | null
-}
-
 // ── Helper para llamadas POST de analytics (computar) ──
-async function analyticsPost<T>(path: string, body: any): Promise<ServiceResult<T>> {
+async function analyticsPost<T>(path: string, body: Record<string, unknown>): Promise<ServiceResult<T>> {
   if (isDemoMode()) return errorResult('Backend actions are disabled in demo mode.')
   const uid = getSelectedResourceUid()
   const range = getTimeRange()
   if (!uid) return { data: null, source: null, status: 'empty', error: 'resource_uid missing' }
   if (!range) return missingRange()
+  const period = path.endsWith('/capacity') || path.endsWith('/des')
+    ? { period_start: range.from }
+    : path.endsWith('/forecasts') ? {} : range
   return tryBackend(() =>
     apiJson<T>(path, {
       method: 'POST',
-      body: JSON.stringify({ resource_uid: uid, from: range.from, to: range.to, ...body }),
+      body: JSON.stringify({ resource_uid: uid, ...period, ...body }),
     })
   )
 }
@@ -464,7 +408,7 @@ async function analyticsGet<T>(path: string): Promise<ServiceResult<T>> {
   if (!uid) return { data: null, source: null, status: 'empty', error: 'resource_uid missing' }
   if (!range) return missingRange()
   return tryBackend(() =>
-    apiJson<T>(`${path}?resource_uid=${uid}&from=${range.from}&to=${range.to}`)
+    apiJson<T>(`${path}?${new URLSearchParams({ resource_uid: uid, from: range.from, to: range.to })}`)
   )
 }
 
@@ -481,7 +425,7 @@ export async function getPercentiles(
   if (!range) return missingRange()
   return tryBackend(() =>
     apiJson<PercentileResult[]>(
-      `/api/v1/analytics/percentiles?resource_uid=${uid}&metric_code=${metricCode}&period_type=${periodType}&from=${range.from}&to=${range.to}`
+      `/api/v1/analytics/percentiles?${new URLSearchParams({ resource_uid: uid, metric_code: metricCode, period_type: periodType, from: range.from, to: range.to })}`
     )
   )
 }
@@ -527,11 +471,11 @@ export async function getAnalyticsForecasts(
 ): Promise<ServiceResult<ForecastResponse[]>> {
   if (isDemoMode()) {
     return mockResult(forecastSeries.filter(point => point.forecast !== null).map((point, index) => ({
-      ForecastUID: `demo-${index}`, ModelVersionID: null, ResourceUID: 'demo-resource',
-      TargetMetric: targetMetric, HorizonSteps: 14, StepUnit: '1d',
-      PeriodStartUTC: new Date(Date.now() + (index + 1) * 86400000).toISOString(),
-      YPred: point.forecast!, YLower: point.lower, YUpper: point.upper,
-      Alpha: 0.05, GeneratedAt: new Date().toISOString(),
+      forecast_uid: `demo-${index}`, model_version_id: null, resource_uid: 'demo-resource',
+      target_metric: targetMetric, horizon_steps: 14, step_unit: '1d',
+      period_start_utc: new Date(Date.now() + (index + 1) * 86400000).toISOString(),
+      y_pred: point.forecast!, y_lower: point.lower, y_upper: point.upper,
+      alpha: 0.05, generated_at: new Date().toISOString(),
     })))
   }
   const uid = getSelectedResourceUid()
@@ -539,54 +483,53 @@ export async function getAnalyticsForecasts(
   if (!uid) return { data: null, source: null, status: 'empty', error: 'resource_uid missing' }
   if (!range) return missingRange()
   return tryBackend(() =>
-    apiJson<ForecastResponse[]>(`/api/v1/analytics/forecasts?resource_uid=${uid}&target_metric=${targetMetric}&from=${range.from}&to=${range.to}`)
+    apiJson<ForecastResponse[]>(`/api/v1/analytics/forecasts?${new URLSearchParams({ resource_uid: uid, target_metric: targetMetric, from: range.from, to: range.to })}`)
   )
 }
 
-export async function computeSnapshots(): Promise<ServiceResult<AnalyticsJob | null>> {
-  return analyticsPost<AnalyticsJob>('/api/v1/analytics/snapshots', {})
+export async function computeSnapshots(): Promise<ServiceResult<{ computed: number; resource_uid: string }>> {
+  return analyticsPost<{ computed: number; resource_uid: string }>('/api/v1/analytics/snapshots', {})
 }
 
 export async function computePercentiles(
   metricCode: string = 'cpu_percent',
   periodType: string = '1h'
-): Promise<ServiceResult<AnalyticsJob | null>> {
-  return analyticsPost<AnalyticsJob>('/api/v1/analytics/percentiles', { metric_code: metricCode, period_type: periodType })
+): Promise<ServiceResult<PercentileResult[]>> {
+  return analyticsPost<PercentileResult[]>('/api/v1/analytics/percentiles', { metric_code: metricCode, period_type: periodType })
 }
 
-export async function computeTrends(): Promise<ServiceResult<AnalyticsJob | null>> {
-  return analyticsPost<AnalyticsJob>('/api/v1/analytics/trends', {})
+export async function computeTrends(): Promise<ServiceResult<TrendResult[]>> {
+  return analyticsPost<TrendResult[]>('/api/v1/analytics/trends', {})
 }
 
-export async function detectPatterns(): Promise<ServiceResult<AnalyticsJob | null>> {
-  return analyticsPost<AnalyticsJob>('/api/v1/analytics/patterns', {})
+export async function detectPatterns(): Promise<ServiceResult<WorkloadPattern>> {
+  return analyticsPost<WorkloadPattern>('/api/v1/analytics/patterns', {})
 }
 
 export async function analyzeCapacity(
   periodType: string = '1d'
-): Promise<ServiceResult<AnalyticsJob | null>> {
-  return analyticsPost<AnalyticsJob>('/api/v1/analytics/capacity', { period_type: periodType })
+): Promise<ServiceResult<CapacityAnalysis>> {
+  return analyticsPost<CapacityAnalysis>('/api/v1/analytics/capacity', { period_type: periodType })
 }
 
-export async function analyzeAnalyticsCosts(): Promise<ServiceResult<AnalyticsJob | null>> {
-  return analyticsPost<AnalyticsJob>('/api/v1/analytics/costs', {})
+export async function analyzeAnalyticsCosts(): Promise<ServiceResult<CostAnalysis>> {
+  return analyticsPost<CostAnalysis>('/api/v1/analytics/costs', {})
 }
 
 export async function computeDES(
   periodType: string = '1d'
-): Promise<ServiceResult<AnalyticsJob | null>> {
-  return analyticsPost<AnalyticsJob>('/api/v1/analytics/des', { period_type: periodType })
+): Promise<ServiceResult<DESComponents>> {
+  return analyticsPost<DESComponents>('/api/v1/analytics/des', { period_type: periodType })
 }
 
 export async function requestForecast(
   targetMetric: string = 'cpu_avg',
   horizonSteps: number = 1
-): Promise<ServiceResult<AnalyticsJob | null>> {
+): Promise<ServiceResult<{ forecast_uid: string }>> {
   const periodStart = new Date()
   periodStart.setUTCMinutes(0, 0, 0)
   periodStart.setUTCHours(periodStart.getUTCHours() + 1)
-  return analyticsPost<AnalyticsJob>('/api/v1/analytics/forecasts', {
-    resource_uid: getSelectedResourceUid(),
+  return analyticsPost<{ forecast_uid: string }>('/api/v1/analytics/forecasts', {
     target_metric: targetMetric,
     horizon_steps: horizonSteps,
     step_unit: '1h',
@@ -737,21 +680,30 @@ export async function getRecommendationEvidence(
   })
 }
 
+interface RecommendationEvaluation {
+  state: string
+  evidence_count: number
+  candidates: Array<{ sku_name: string; selected: boolean; feasible: boolean }>
+}
+
 export async function evaluateRecommendations(
   resourceUid: string,
-  policyUid: string | null,
+  policyUid: string,
   horizonDays: number,
   from: string,
   to: string,
   currency: string = 'USD'
-): Promise<ServiceResult<any>> {
+): Promise<ServiceResult<RecommendationEvaluation>> {
   if (isDemoMode()) return errorResult('Evaluation is not available in demo mode.')
+  if (!policyUid || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(policyUid) || policyUid === '00000000-0000-0000-0000-000000000000') {
+    return errorResult('Select a valid optimization policy.')
+  }
   const uid = resourceUid || getSelectedResourceUid()
   const range = from && to ? { from, to } : getTimeRange()
   if (!uid) return { data: null, source: null, status: 'empty', error: 'resource_uid missing' }
   if (!range) return missingRange()
   return tryBackend(() =>
-    apiJson('/api/v1/recommendations/evaluate', {
+    apiJson<RecommendationEvaluation>('/api/v1/recommendations/evaluate', {
       method: 'POST',
       body: JSON.stringify({
         resource_uid: uid,
@@ -786,7 +738,7 @@ export async function getRecommendationTrace(uid: string): Promise<ServiceResult
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Audit & Traceability (requieren CCO_DATA_DSN → 503 sin él)
+// Audit & Traceability (cco_app)
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function getAuditEvents(
@@ -803,15 +755,12 @@ export async function getAuditEvents(
     offset?: number
   }
 ): Promise<ServiceResult<AuditEventsResponse | null>> {
-  const uid = getSelectedResourceUid()
   const range = getTimeRange()
-  if (!uid) return { data: null, source: null, status: 'empty', error: 'resource_uid missing' }
-  if (!range) return missingRange()
-
+  const from = params?.from ?? range?.from
+  const to = params?.to ?? range?.to
   const query = new URLSearchParams()
-  query.set('resource_uid', uid)
-  query.set('from', range.from)
-  query.set('to', range.to)
+  if (from) query.set('from', from)
+  if (to) query.set('to', to)
   if (params?.action) query.set('action', params.action)
   if (params?.entity_type) query.set('entity_type', params.entity_type)
   if (params?.entity_id) query.set('entity_id', params.entity_id)
@@ -856,7 +805,7 @@ export async function getKpis(): Promise<ServiceResult<any>> {
   if (costs.status !== 'ready' || !costs.data) return { ...costs, data: null }
   const [recommendations, analysis] = await Promise.all([getRecommendations(uid), getAnalyticsCosts()])
   const rec = recommendations.status === 'ready' ? recommendations.data?.[0] : null
-  const projected = analysis.status === 'ready' && analysis.data?.Available ? analysis.data.ProjectedMonthly : null
+  const projected = analysis.status === 'ready' && analysis.data?.available ? analysis.data.projected_monthly : null
   if (projected !== null && !Number.isFinite(projected)) return errorResult('Invalid estimated costs response')
   return backendResult({
     status: null,
@@ -944,21 +893,21 @@ export async function getPerfSeries(
   const pointMap = new Map<string, any>()
 
   cpuPoints.forEach((p) => {
-    if (!p.PeriodStartUTC || p.Value == null || p.Method === 'not_available') return
-    const percentile = Math.round(p.Percentile * 100)
+    if (!p.period_start_utc || p.value == null || p.method === 'not_available') return
+    const percentile = Math.round(p.percentile * 100)
     if (![50, 95, 99].includes(percentile)) return
-    const existing = pointMap.get(p.PeriodStartUTC)
+    const existing = pointMap.get(p.period_start_utc)
     if (existing) {
-      existing[`p${percentile}`] = p.Value
+      existing[`p${percentile}`] = p.value
       return
     }
-    pointMap.set(p.PeriodStartUTC, {
-      t: new Date(p.PeriodStartUTC).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-      timestamp: p.PeriodStartUTC,
+    pointMap.set(p.period_start_utc, {
+      t: new Date(p.period_start_utc).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+      timestamp: p.period_start_utc,
       idx: pointMap.size,
-      p50: percentile === 50 ? p.Value : null,
-      p95: percentile === 95 ? p.Value : null,
-      p99: percentile === 99 ? p.Value : null,
+      p50: percentile === 50 ? p.value : null,
+      p95: percentile === 95 ? p.value : null,
+      p99: percentile === 99 ? p.value : null,
       io: null,
       memory: null,
       sessions: null,
@@ -995,8 +944,8 @@ export async function getPerfSummary(): Promise<ServiceResult<any[]>> {
   const result = await getPercentiles()
   if (result.status !== 'ready' || !result.data?.length) return { ...result, data: null }
   const summary = [50, 95, 99].flatMap(percentile => {
-    const latest = result.data!.filter(row => Math.round(row.Percentile * 100) === percentile && row.Value != null && row.Method !== 'not_available').at(-1)
-    return latest ? [{ label: `CPU p${percentile}`, value: `${latest.Value!.toFixed(1)}%`, tone: 'good' }] : []
+    const latest = result.data!.filter(row => Math.round(row.percentile * 100) === percentile && row.value != null && row.method !== 'not_available').at(-1)
+    return latest ? [{ label: `CPU p${percentile}`, value: `${latest.value!.toFixed(1)}%`, tone: 'good' }] : []
   })
   return backendResult(summary)
 }
@@ -1031,7 +980,13 @@ export async function getPersistedScenarios(resourceUid: string): Promise<Servic
 }
 
 export async function getForecastSeries(): Promise<ServiceResult<any[]>> {
-  return isDemoMode() ? mockResult(forecastSeries) : emptyResult('no_data')
+  if (isDemoMode()) return mockResult(forecastSeries)
+  const result = await getAnalyticsForecasts()
+  if (!result.data) return { ...result, data: null }
+  return backendResult(result.data.map(point => ({
+    t: new Date(point.period_start_utc).toLocaleString('en-US'),
+    observed: null, forecast: point.y_pred, lower: point.y_lower, upper: point.y_upper,
+  })))
 }
 
 export async function getForecastMeta(): Promise<ServiceResult<any>> {
@@ -1045,28 +1000,28 @@ export async function getWorkloadHourly(): Promise<ServiceResult<any[]>> {
   if (!uid || !range) return emptyResult('no_resource')
   const query = new URLSearchParams({ resource_uid: uid, period_type: '1h', from: range.from, to: range.to })
   const response = await tryBackend(() => apiJson<Array<{
-    PeriodStartUTC: string
-    HourOfDay: number
-    WorkloadIntensity: number
-    SessionsAvg: number
-    AvailableMetrics: string[]
+    period_start_utc: string
+    hour_of_day: number
+    workload_intensity: number
+    sessions_avg: number
+    available_metrics: string[]
   }>>(`/api/v1/analytics/snapshots?${query}`))
   if (response.status !== 'ready' || !response.data) return { ...response, data: null }
   if (!Array.isArray(response.data) || response.data.some(row =>
-    !Array.isArray(row.AvailableMetrics) || !Number.isInteger(row.HourOfDay) || row.HourOfDay < 0 || row.HourOfDay > 23
+    !Array.isArray(row.available_metrics) || !Number.isInteger(row.hour_of_day) || row.hour_of_day < 0 || row.hour_of_day > 23
   )) return errorResult('Invalid hourly snapshots response')
   const hours = Array.from({ length: 24 }, (_, hour) => ({
     hour: `${String(hour).padStart(2, '0')}:00`,
     intensitySum: 0, intensityCount: 0, sessionsSum: 0, sessionsCount: 0,
   }))
   for (const row of response.data) {
-    const entry = hours[row.HourOfDay]
-    if (row.AvailableMetrics.includes('workload_intensity') && Number.isFinite(row.WorkloadIntensity)) {
-      entry.intensitySum += row.WorkloadIntensity
+    const entry = hours[row.hour_of_day]
+    if (row.available_metrics.includes('workload_intensity') && Number.isFinite(row.workload_intensity)) {
+      entry.intensitySum += row.workload_intensity
       entry.intensityCount++
     }
-    if (row.AvailableMetrics.includes('sessions_avg') && Number.isFinite(row.SessionsAvg)) {
-      entry.sessionsSum += row.SessionsAvg
+    if (row.available_metrics.includes('sessions_avg') && Number.isFinite(row.sessions_avg)) {
+      entry.sessionsSum += row.sessions_avg
       entry.sessionsCount++
     }
   }
@@ -1084,12 +1039,12 @@ export async function getWorkloadClassification(): Promise<ServiceResult<Workloa
   const result = await getWorkloadPattern()
   if (result.status !== 'ready' || !result.data) return { ...result, data: null }
   return backendResult({
-    pattern: result.data.IntensityBand || 'Not available',
+    pattern: result.data.intensity_band || 'Not available',
     confidence: null,
-    evidence: result.data.PeakHours?.length ? [`Horas pico: ${result.data.PeakHours.join(', ')}`] : [],
+    evidence: result.data.peak_hours?.length ? [`Horas pico: ${result.data.peak_hours.join(', ')}`] : [],
     metrics: [
-      { label: 'Peaks per day', value: String(result.data.PeakFrequency) },
-      { label: 'Average peak duration', value: `${result.data.AvgPeakDuration} h` },
+      { label: 'Peaks per day', value: String(result.data.peak_frequency) },
+      { label: 'Average peak duration', value: `${result.data.avg_peak_duration} h` },
     ],
   })
 }
@@ -1213,24 +1168,39 @@ export interface ReportJob {
   report_type?: string
 }
 
-export async function generateOptimizationReport(request: ReportRequest): Promise<ServiceResult<ReportResponse | null>> {
+async function submitReport<T>(path: string, request: ReportRequest): Promise<ServiceResult<T>> {
   const uid = request.resource_uid || getSelectedResourceUid()
-  const range = request.from && request.to ? { from: request.from, to: request.to } : getTimeRange()
-  if (!uid) return { data: null, source: null, status: 'empty', error: 'resource_uid missing' }
+  const range = request.from && request.to ? request : getTimeRange()
+  if (!uid) return emptyResult('no_resource')
   if (!range) return missingRange()
-  return tryBackend(() => apiJson<ReportResponse>('/api/v1/reports/optimization', { method: 'POST', body: JSON.stringify({ resource_uid: uid, from: range.from, to: range.to, format: request.format, recommendation_uids: request.recommendation_uids, include_audit: request.include_audit, include_trace: request.include_trace, include_evidence: request.include_evidence, include_risks: request.include_risks, include_metrics: request.include_metrics, title: request.title, parameters: request.parameters }) }))
+  const { include_trace, include_audit } = request
+  if (include_trace !== undefined && include_audit !== undefined && include_trace !== include_audit) {
+    return errorResult('Audit and trace options must match.')
+  }
+  return tryBackend(() => apiJson<T>(path, {
+    method: 'POST',
+    body: JSON.stringify({
+      resource_uid: uid, from: range.from, to: range.to, format: request.format,
+      recommendation_uids: request.recommendation_uids,
+      include_audit: include_audit ?? include_trace,
+      include_evidence: request.include_evidence, include_risks: request.include_risks,
+      include_metrics: request.include_metrics, title: request.title, parameters: request.parameters,
+    }),
+  }))
 }
 
-export async function queueOptimizationReport(request: ReportRequest): Promise<ServiceResult<ReportJob | null>> {
-  const uid = request.resource_uid || getSelectedResourceUid()
-  const range = request.from && request.to ? { from: request.from, to: request.to } : getTimeRange()
-  if (!uid) return { data: null, source: null, status: 'empty', error: 'resource_uid missing' }
-  if (!range) return missingRange()
-  return tryBackend(() => apiJson<ReportJob>('/api/v1/reports', { method: 'POST', body: JSON.stringify({ resource_uid: uid, from: range.from, to: range.to, format: request.format, recommendation_uids: request.recommendation_uids, include_audit: request.include_audit, include_trace: request.include_trace, include_evidence: request.include_evidence, include_risks: request.include_risks, include_metrics: request.include_metrics, title: request.title, parameters: request.parameters }) }))
+export function generateOptimizationReport(request: ReportRequest) {
+  return submitReport<ReportResponse>('/api/v1/reports/optimization', request)
 }
 
-export async function getReport(uid: string): Promise<ServiceResult<ReportResponse | null>> {
-  return tryBackend(() => apiJson<ReportResponse>(`/api/v1/reports/${uid}`))
+export function queueOptimizationReport(request: ReportRequest) {
+  return submitReport<ReportJob>('/api/v1/reports', request)
+}
+
+type ReportDocument = ReportResponse['report'] & { artifact?: ReportResponse['artifact'] }
+
+export async function getReport(uid: string): Promise<ServiceResult<ReportDocument>> {
+  return tryBackend(() => apiJson<ReportDocument>(`/api/v1/reports/${uid}`))
 }
 
 export async function getReportStatus(uid: string): Promise<ServiceResult<ReportJob | null>> {
@@ -1253,7 +1223,7 @@ export async function downloadReportArtifact(uid: string): Promise<ServiceResult
   }
   return tryBackend(async () => {
     const res = await apiFetch(`/api/v1/reports/${uid}/artifact`)
-    if (!res.ok) throw new Error(res.statusText || `Error ${res.status}`)
+    if (!res.ok) throw await apiError(res)
     return await res.blob()
   })
 }
