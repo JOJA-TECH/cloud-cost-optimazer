@@ -100,7 +100,7 @@ def _load_features(dsn: str, resource_uid: str, hours: int) -> pd.DataFrame:
                 where r.resource_uid = %s
                   and f.period_type = '1h'
                   and f.period_start_utc is not null
-                order by f.period_start_utc
+                order by f.period_start_utc desc
                 limit %s
                 """,
                 (resource_uid, hours),
@@ -128,27 +128,27 @@ def _build_training_matrix(
     df["cpu_avg_rolling_6h"] = df["cpu_avg"].rolling(6).mean()
     df["workload_intensity_lag_1h"] = df["workload_intensity"].shift(1)
     df["workload_intensity_rolling_3h"] = df["workload_intensity"].rolling(3).mean()
-    df["storage_growth_lag_1h"] = df["storage_used_bytes"].shift(1)
-    df["hour_sin"] = np.sin(2 * np.pi * df["hour_of_day"] / 24.0)
-    df["hour_cos"] = np.cos(2 * np.pi * df["hour_of_day"] / 24.0)
-    df["day_of_week"] = df["day_of_week"].astype(float)
+    df["storage_growth_lag_1h"] = df["storage_growth_bytes"].shift(1)
+    hours = df["period_start_utc"].dt.hour
+    df["hour_sin"] = np.sin(2 * np.pi * hours / 24.0)
+    df["hour_cos"] = np.cos(2 * np.pi * hours / 24.0)
+    df["day_of_week"] = df["period_start_utc"].dt.dayofweek.astype(float)
     df["is_peak_hour"] = df["is_peak_hour"].astype(float)
 
     # Target: next-period value of the source series (self-join t+1h).
     source_col = TARGET_SOURCE_COLUMN.get(target, target)
-    df["target_next"] = df[source_col].shift(-1)
+    next_hour = df["period_start_utc"].shift(-1) == df["period_start_utc"] + pd.Timedelta(hours=1)
+    df["target_next"] = df[source_col].shift(-1).where(next_hour)
 
     # Required features must be present.
     for col in REQUIRED_FEATURES:
         if col in df.columns:
             df = df[df[col].notna()]
 
-    # Optional: impute with median + missing flag.
+    # Fit the median imputer only on the training split, as in serving.
     for col in OPTIONAL_FEATURES:
         if col in df.columns:
             df[f"feature_missing_{col}"] = df[col].isna().astype(int)
-            median = df[col].median()
-            df[col] = df[col].fillna(median)
 
     feature_cols = [
         c

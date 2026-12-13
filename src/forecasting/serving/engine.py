@@ -148,7 +148,7 @@ class InferenceEngine:
         enriched = add_derived_features(frame.copy(), self.spec)
         modeling = build_modeling_frame(enriched, artifact.target, self.spec)
 
-        if modeling.empty:
+        if modeling.empty or modeling["period_start_utc"].iloc[-1] != frame["period_start_utc"].iloc[-1]:
             return None, "insufficient_data"
 
         # Name-mapping + missing-flag derivation: ensure every feature the
@@ -222,6 +222,9 @@ class InferenceEngine:
             cutoff = pd.to_datetime(cutoff_time, utc=True)
 
         frame = self.reader.fetch_hourly_features(resource_uid)
+        # Apply the cutoff before freshness checks and timestamping the output.
+        if cutoff is not None and not frame.empty:
+            frame = frame[frame["period_start_utc"] <= cutoff].reset_index(drop=True)
 
         if frame.empty:
             return self._response(
@@ -255,7 +258,7 @@ class InferenceEngine:
                 status="insufficient_data",
             )
 
-        X, status = self.build_input_matrix(frame, cutoff, artifact)
+        X, status = self.build_input_matrix(frame, None, artifact)
         if X is None:
             return self._response(
                 artifact,
@@ -286,6 +289,7 @@ class InferenceEngine:
         # configured. The forecast_uid is returned to the caller so Go can
         # use it as the shared public reference.
         forecast_uid: UUID | None = None
+        interval = self._build_interval(artifact, value)
         if status == "ok" and self.writer is not None:
             try:
                 forecast_uid = self.writer.persist_forecast(
@@ -296,17 +300,13 @@ class InferenceEngine:
                     horizon_minutes=horizon_minutes,
                     period_start_utc=period_future,
                     y_pred=value,
-                    y_lower=None,
-                    y_upper=None,
-                    alpha=0.0,
+                    y_lower=interval["lower"] if interval else None,
+                    y_upper=interval["upper"] if interval else None,
+                    alpha=1.0 - interval["nominal_coverage"] if interval else 0.0,
                     dataset_hash=dataset_hash,
                 )
-            except Exception as exc:  # noqa: BLE001 - persistence must not fail inference
-                import logging
-
-                logging.getLogger("forecast.grpc").warning(
-                    "forecast persistence failed for %s: %s", resource_uid, exc
-                )
+            except Exception as exc:
+                raise InferenceError("forecast persistence failed") from exc
 
         return self._response(
             artifact,
@@ -317,7 +317,7 @@ class InferenceEngine:
             status="ok",
             value=value,
             period_start_utc=period_future,
-            interval=self._build_interval(artifact, value),
+            interval=interval,
             forecast_uid=forecast_uid,
         )
 
@@ -374,9 +374,12 @@ class InferenceEngine:
             return None
         if not (np.isfinite(lo) and np.isfinite(hi)):
             return None
+        coverage = float(config.get("formal_guarantee_level", 0.0))
+        if not 0 < coverage < 1 or lo > hi:
+            return None
         return {
             "lower": lo,
             "upper": hi,
             "method": str(config.get("primary_method", "conformal")),
-            "nominal_coverage": float(config.get("formal_guarantee_level", 0.0)),
+            "nominal_coverage": coverage,
         }

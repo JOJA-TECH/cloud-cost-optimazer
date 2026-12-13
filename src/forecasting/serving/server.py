@@ -93,7 +93,7 @@ class ForecastServicer(forecast_pb2_grpc.ForecastServiceServicer):
 
         cutoff = None
         if request.HasField("cutoff_time"):
-            cutoff = request.cutoff_time.ToDatetime().astimezone(UTC).isoformat()
+            cutoff = request.cutoff_time.ToDatetime(tzinfo=UTC).isoformat()
 
         try:
             payload = self.engine.predict(

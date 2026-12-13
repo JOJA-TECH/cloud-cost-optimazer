@@ -183,16 +183,15 @@ class ForecastWriter:
     ) -> int:
         """Resolve model_name/version to ml.model_version.model_version_id.
 
-        Creates a minimal candidate registry row when the artifact has not
-        been registered through training yet (Slice 2 bridge; Slice 3
-        replaces this with proper training-run registration).
+        The registry requires a real training_run_id. Serving cannot create
+        a candidate without its training lineage.
         """
         # model_version is a semver string like "5.0.0"; the DB column is an
-        # integer. Use the major component for the lookup/insert.
+        # integer. Training uses the major component for the lookup.
         try:
             version_int = int(str(model_version).split(".")[0])
-        except (ValueError, AttributeError):
-            version_int = 0
+        except ValueError as exc:
+            raise FeatureStoreError("invalid model version") from exc
 
         with self.connect() as conn:
             rows = query(
@@ -208,21 +207,7 @@ class ForecastWriter:
             if rows:
                 return int(rows[0]["model_version_id"])
 
-            # Minimal registry row so the forecast can reference a model.
-            # stage='candidate' signals it has not gone through training yet.
-            cur = conn.cursor()
-            cur.execute(
-                """
-                insert into ml.model_version (model_name, version, framework, stage, params, metrics_summary)
-                values (%s, %s, 'serving_artifact', 'candidate', '{}'::jsonb, '{}'::jsonb)
-                returning model_version_id
-                """,
-                (model_name, version_int),
-            )
-            row = cur.fetchone()
-            model_version_id = int(row[0])
-            conn.commit()
-            return model_version_id
+            raise FeatureStoreError(f"unregistered model: {model_name} {model_version}")
 
     def persist_forecast(
         self,
@@ -305,8 +290,9 @@ class ForecastWriter:
                         ),
                     )
                     existing = cur.fetchone()
-                    if existing:
-                        forecast_uid = UUID(str(existing[0]))
+                    if not existing:
+                        raise FeatureStoreError("forecast disappeared after conflict")
+                    forecast_uid = UUID(str(existing[0]))
             conn.commit()
 
         return forecast_uid
