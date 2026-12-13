@@ -8,33 +8,26 @@ Base URL (desarrollo local): `http://localhost:8080`
 
 ## Tabla de contenidos
 
-1. [Variables de entorno](#variables-de-entorno)
-2. [Compilar y ejecutar](#compilar-y-ejecutar)
-3. [Endpoints públicos](#endpoints-públicos)
-   - [GET /](#get-)
-   - [GET /healthz](#get-healthz)
-   - [POST /auth/register](#post-authregister)
-   - [POST /auth/login](#post-authlogin)
-   - [GET /auth/oidc/login](#get-authocidlogin)
-   - [GET /auth/oidc/callback](#get-authocidcallback)
-   - [POST /auth/m2m/token](#post-authm2mtoken)
-   - [POST /auth/token/refresh](#post-authrefreshtoken)
-4. [Endpoints protegidos](#endpoints-protegidos)
-   - [GET /api/v1/users](#get-apiv1users)
-   - [POST /api/v1/can](#post-apiv1can)
-   - [Jobs (cola duradera)](#jobs-cola-duradera)
-   - [Recommendation Engine (Module 7)](#recommendation-engine-module-7)
-5. [Cloud (Gestión de Nube y Fuentes de Datos)](#cloud-gestion-de-nube-y-fuentes-de-datos)
-6. [Adquisición y Monitoreo de Datos](#adquisicion-y-monitoreo-de-datos)
-7. [Gestión de Datos](#gestion-de-datos)
-8. [Analítica y Optimización](#analitica-y-optimizacion)
-9. [Observabilidad y logging](#observabilidad-y-logging)
-10. [Seguridad de la API](#seguridad-de-la-api)
-11. [Códigos de error](#codigos-de-error)
-12. [Headers de trazabilidad](#headers-de-trazabilidad)
-13. [Ejemplos completos (PowerShell)](#ejemplos-completos-powershell)
-14. [Endpoints pendientes (futuro)](#endpoints-pendientes-futuro)
-15. [Estructura del repositorio](#estructura-del-repositorio)
+1. [Variables de entorno](#1-variables-de-entorno)
+2. [Compilar y ejecutar](#2-compilar-y-ejecutar)
+3. [Endpoints públicos](#3-endpoints-públicos)
+4. [Endpoints protegidos](#4-endpoints-protegidos)
+   - [Jobs](#jobs-cola-duradera)
+5. [Cloud (Gestión de Nube y Fuentes de Datos)](#5-cloud-gestión-de-nube-y-fuentes-de-datos)
+6. [Adquisición y monitoreo](#6-adquisición-y-monitoreo)
+7. [Gestión de datos](#7-gestión-de-datos)
+8. [Analítica y optimización](#8-analítica-y-optimización)
+   - [Registro de modelos](#get-apiv1mlmodels)
+9. [Recomendaciones](#9-recomendaciones)
+10. [Reportes](#10-reportes)
+11. [Auditoría](#11-auditoría)
+12. [Observabilidad y logging](#12-observabilidad-y-logging)
+13. [Seguridad de la API](#13-seguridad-de-la-api)
+14. [Códigos de error](#14-códigos-de-error)
+15. [Headers de trazabilidad](#15-headers-de-trazabilidad)
+16. [Ejemplos completos (PowerShell)](#16-ejemplos-completos-powershell)
+17. [Rutas opcionales OIDC](#17-rutas-opcionales-oidc)
+18. [Estructura del repositorio](#18-estructura-del-repositorio)
 
 ---
 
@@ -44,7 +37,10 @@ Base URL (desarrollo local): `http://localhost:8080`
 |----------|------------------|-------------|
 | `CCO_DB_DSN` | `file::memory:?cache=shared` | Cadena de conexión. SQLite en memoria para dev; PostgreSQL DSN para prod. |
 | `CCO_DB_DRIVER` | `sqlite` | `sqlite` o `postgres` |
-| `CCO_DATA_DSN` | (vacío) | DSN PostgreSQL de `cco_data`; habilita los módulos de adquisición, analítica y recomendaciones. |
+| `CCO_DATA_DSN` | (vacío) | DSN PostgreSQL de `cco_data`; habilita adquisición, datos, analítica, recomendaciones y reportes. Sin él, estas rutas devuelven 503. |
+| `CCO_ML_MODE` | `baseline` | `grpc` usa Python; `not_available` desactiva la inferencia. La simulación baseline no persiste pronósticos. |
+| `CCO_ML_ENDPOINT` | `127.0.0.1:50051` | Destino gRPC local. |
+| `CCO_ML_REQUEST_TIMEOUT_SECONDS` | `10` | Tiempo límite de solicitud ML. |
 | `CCO_JWT_SIGNING_KEY` | `dev-secret-change-in-production` | Clave para firmar JWT. **Cámbiala en producción.** |
 | `CCO_HTTP_ADDR` | `:8080` | Dirección y puerto del servidor HTTP |
 | `CCO_OIDC_ISSUER_URL` | (vacío) | Issuer de Entra ID / Keycloak / Google. Si está vacío, OIDC queda deshabilitado. |
@@ -138,6 +134,10 @@ curl http://localhost:8080/healthz
 ```
 
 ---
+
+### GET /readyz
+
+Diagnóstico de dependencias: `200 {"status":"ready"}` o `503 NOT_READY`. `/healthz` indica que el proceso responde; la ausencia de `CCO_DATA_DSN` deshabilita los módulos analíticos aunque el proceso esté saludable.
 
 ### POST /auth/register
 
@@ -385,25 +385,43 @@ curl -X POST http://localhost:8080/api/v1/can -H "Authorization: Bearer $token" 
 
 ---
 
-## 4.5. Jobs (cola duradera)
+### Jobs (cola duradera)
 
 Todos los endpoints requieren `Authorization: Bearer <access_token>` y pasan por `AuthMiddleware`.
 
+### POST /api/v1/jobs
+
+Encolado genérico (`jobs:write`, `platform_admin`). Acepta `type`, `payload` y opcionalmente `organization_id`, `project_id`, `idempotency_key`, `max_attempts`, `schedule_in_sec`. Devuelve `201` con `id`, `type`, `status`, intentos y fechas. Las rutas especializadas devuelven `202` con el mismo DTO. El worker reclama trabajos solo en PostgreSQL.
+
 ### POST /api/v1/jobs/acquisition
 
-Encola un job de tipo `acquisition:run` que ejecuta `acquisition.Service.RunCycle` para la organización del caller. Responde `202 Accepted` con `job_id` sin bloquear la API. Requiere permiso `acquisitions:run`.
+Encola un job de tipo `acquisition:run` que ejecuta `acquisition.Service.RunCycle` para la organización del caller. Responde `202 Accepted` con `id` sin bloquear la API. Requiere permiso `acquisitions:run`.
 
 ### POST /api/v1/jobs/report
 
-Encola un job de tipo `report:optimization`. Responde `202 Accepted` con `job_id`. Requiere permiso `reports:write`.
+Encola un job de tipo `report:optimization`. Responde `202 Accepted` con `id`. Requiere permiso `reports:write`.
 
 ### POST /api/v1/jobs/analytics
 
-Encola un job de tipo `analytics:compute` que ejecuta computaciones analíticas según el payload. Responde `202 Accepted` con `job_id`. Requiere permiso `analytics:compute`.
+Encola un job de tipo `analytics:compute` que ejecuta computaciones analíticas según el payload. Responde `202 Accepted` con `id`. Requiere permiso `analytics:compute`.
 
 ### POST /api/v1/jobs/recommendation
 
-Encola un job de tipo `recommendation:generate` que ejecuta `GenerateRecommendation` y persiste la decisión en `cco_data`. Responde `202 Accepted` con `job_id`. Requiere permiso `recommendations:write`.
+Encola una generación pesada con el worker durable de `jobs`. Requiere `recommendations:write` y devuelve `202 Accepted` con el DTO del job. El actor autenticado se conserva en la ejecución y en la auditoría; no se acepta un actor elegido por el cliente.
+
+```json
+{
+  "resource_uid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "policy_uid": "11111111-2222-3333-4444-555555555555",
+  "from": "2026-10-01T00:00:00Z",
+  "to": "2026-11-01T00:00:00Z",
+  "horizon_days": 7,
+  "currency": "USD",
+  "force_refresh": false
+}
+```
+
+La ventana debe ser creciente, `horizon_days` debe estar entre 1 y 365 y `currency` debe ser un código de tres letras mayúsculas. Consulta estado/error del job con `GET /api/v1/jobs/{id}` (`jobs:read`); el job usa el tipo `recommendation:generate`. Cuando el estado sea `completed`, recupera la recomendación persistida con `GET /api/v1/recommendations?resource_uid=...` (`recommendations:read`).
 
 ### GET /api/v1/jobs
 
@@ -415,292 +433,11 @@ Consulta el estado de un job. Requiere permiso `jobs:read`.
 
 ### DELETE /api/v1/jobs/{id}
 
-Cancela un job. Requiere permiso `jobs:write`.
+Cancela un job. Requiere `jobs:cancel` (`platform_admin` y `db_admin`).
 
 ---
 
 ## 5. Cloud (Gestión de Nube y Fuentes de Datos)
-
-El backend emite logs estructurados a `stdout` mediante `log/slog` (estándar de Go 1.22). No hay dependencias externas ni un servicio de logs separado: stdout es la interfaz hacia cualquier colector (Loki, ELK, Fluentd, CloudWatch).
-
-### Variable de entorno
-
-| Variable | Valor por defecto | Descripción |
-|----------|------------------|-------------|
-| `CCO_LOG_FORMAT` | (vacío = texto) | `json` para salida JSON; cualquier otro valor produce texto legible |
-
-### Ejemplo de salida (texto)
-
-```
-time=2026-10-30T10:15:05Z level=INFO msg="user registered" user_id=... email=ana@example.com display_name="Ana Pérez" status=active
-time=2026-10-30T10:15:12Z level=INFO msg="authenticated request" request_id=... correlation_id=... user_id=... email=ana@example.com auth_method=password org_id=... org_role=viewer path=/api/v1/can method=POST
-time=2026-10-30T10:15:15Z level=WARN msg="auth failed: token validation error" path=/api/v1/users remote=... error=... code=TOKEN_EXPIRED
-```
-
-### Ejemplo de salida (JSON, `CCO_LOG_FORMAT=json`)
-
-```json
-{"time":"2026-10-30T10:15:12Z","level":"INFO","msg":"authenticated request","request_id":"...","correlation_id":"...","user_id":"...","email":"ana@example.com","auth_method":"password","org_id":"...","org_role":"viewer","path":"/api/v1/can","method":"POST"}
-```
-
-### Campos obligatorios en logs de autenticación
-
-| Campo | Descripción |
-|-------|-------------|
-| `request_id` | Identificador de solicitud (generado si el cliente no envía `X-Request-ID`) |
-| `correlation_id` | Identificador de correlación para lineage (por defecto igual a `request_id`) |
-| `user_id` | UUID del usuario autenticado |
-| `email` | Correo del usuario |
-| `auth_method` | `password` | Método de autenticación utilizado (solo `password` en Report 1.0) |
-| `org_id` | UUID de la organización activa |
-| `org_role` | `owner`, `admin`, `member` o `viewer` |
-| `project_id` | UUID del proyecto activo (si aplica) |
-| `path` | Ruta HTTP solicitada |
-| `method` | Método HTTP |
-
-### Eventos registrados
-
-- `user registered` — POST /auth/register exitoso
-- `user logged in` — POST /auth/login exitoso
-- `m2m token issued` — POST /auth/m2m/token exitoso
-- `authenticated request` — cada request autenticado que pasa el middleware
-- `auth failed` — fallos de autenticación (credenciales inválidas, usuario inactivo, cuenta bloqueada, formato incorrecto)
-
-### Uso con colector externo
-
-```powershell
-# Producción: salida JSON hacia un colector
-$env:CCO_LOG_FORMAT = "json"
-.\cco-app.exe | tee cco-app.log
-# o redirigir a: fluentd, loki, filebeat, cloudwatch, etc.
-```
-
-**shortcut:** un solo handler global para toda la aplicación; upgrade: handler por módulo con niveles diferentes si el volumen de logs lo justifica (ver ADR-006).
-
----
-
-## 10. Seguridad de la API
-
-### Resumen de medidas de seguridad
-
-| Medida | Estado | Descripción |
-|--------|--------|-------------|
-| Hash de contraseñas | ✅ Argon2id | `golang.org/x/crypto/argon2`, memory-hard, resistente a GPU/ASIC |
-| Firma JWT | ✅ HS256 | Clave simétrica, TTL 15 min access / 7 días refresh |
-| Refresh token rotation | ✅ Implementado | Revoca el refresh token usado y emite uno nuevo |
-| Rate limiting | ✅ 60 req/min por IP | Ventana deslizante, respuesta 429 al exceder |
-| Account lockout | ✅ 5 intentos / 15 min | Bloqueo temporal por email tras fallos repetidos |
-| Security headers | ✅ Implementado | `nosniff`, `DENY`, `no-referrer`, CSP, HSTS |
-| CORS | ✅ Implementado | Orígenes, métodos y headers controlados |
-| Trazabilidad | ✅ Implementado | `request_id`, `correlation_id` en logs y contexto |
-
-### Hash de contraseñas: Argon2id
-
-Las contraseñas se hashean con **Argon2id** (ganador del Password Hashing Competition 2015), usando `golang.org/x/crypto/argon2`. Es memory-hard, lo que lo hace resistente a ataques con GPU y ASIC.
-
-**Parámetros utilizados:**
-- Memoria: 64 MB
-- Iteraciones: 3
-- Paralelismo: 4 hilos
-- Longitud de clave: 32 bytes
-- Longitud de sal: 16 bytes (aleatoria por contraseña)
-
-**Formato del hash almacenado:** `base64(salt) + "." + base64(hash)`
-
-**shortcut:** Parámetros fijos en código; upgrade: hacer configurables vía variables de entorno y aumentar memoria/iteraciones según evolucione el hardware.
-
-### ¿Qué es más seguro que el actual?
-
-| Componente | Actual (Report 1.0) | Más seguro (upgrade) | Por qué |
-|------------|---------------------|----------------------|---------|
-| Hash de password | Argon2id (64 MB, 3 iter, 4 threads) | Argon2id con memoria >64 MB, más iteraciones, o **scrypt** | Mayor memoria e iteraciones aumentan el costo para atacantes con GPU/ASIC. Scrypt es también memory-hard y estándar IETF RFC 7914. |
-| Firma JWT | HS256 (clave simétrica) | **RS256** (RSA) o **EdDSA/Ed25519** | Firma asimétrica: la clave privada solo firma, la pública verifica. Permite rotación de claves sin compartir secretos entre instancias. |
-| Almacenamiento de refresh tokens | `sync.Map` en memoria | **DB / Redis** con rotación y detección de reuso | Persistencia y detección de uso simultáneo de un mismo refresh token (posible robo). |
-
-### Rate limiting
-
-- **Límite:** 60 requests por minuto por IP.
-- **Ventana:** Deslizante de 60 segundos.
-- **Respuesta:** `429 Too Many Requests` con cuerpo JSON `{"code":"RATE_LIMITED","message":"too many requests, please try again later"}`.
-- **Detección de IP:** Usa `X-Forwarded-For` si está presente, si no `RemoteAddr`.
-
-**shortcut:** Almacenamiento en memoria (`sync.Map`); se reinicia al reiniciar la app. Upgrade: Redis-backed limiter para múltiples instancias.
-
-### Account lockout (bloqueo de cuenta)
-
-- **Umbral:** 5 intentos fallidos de login por email.
-- **Bloqueo:** 15 minutos tras alcanzar el umbral.
-- **Reinicio:** El contador se resetea en login exitoso.
-- **Respuesta durante bloqueo:** `429 Too Many Requests` con mensaje indicando bloqueo temporal.
-
-**shortcut:** Almacenamiento en memoria; no sobrevive reinicios. Upgrade: persistir en DB/Redis con coordinación distribuida.
-
-### Security headers aplicados a todas las respuestas
-
-| Header | Valor | Propósito |
-|--------|-------|-----------|
-| `X-Content-Type-Options` | `nosniff` | Evita que el navegador infiera el MIME type |
-| `X-Frame-Options` | `DENY` | Evita clickjacking (no se puede incrustar en iframes) |
-| `Referrer-Policy` | `no-referrer` | No envía información de referencia a otros sitios |
-| `Content-Security-Policy` | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'` | Restringe fuentes de contenido cargable |
-| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` | Fuerza HTTPS en navegadores que lo soporten |
-
-**shortcut:** CSP permisiva para desarrollo; upgrade: endurecer directivas CSP para producción.
-
-### CORS
-
-- `Access-Control-Allow-Origin: *` (todos los orígenes en dev)
-- Métodos permitidos: GET, POST, OPTIONS, PUT, DELETE
-- Headers permitidos: Authorization, Content-Type, X-Request-ID, X-Correlation-ID, X-Org-ID, X-Project-ID
-
-**shortcut:** Permite todos los orígenes; upgrade: restringir a dominios explícitos en producción.
-
----
-
-## 11. Códigos de error
-
-Todos los errores devuelven JSON con formato:
-```json
-{
-  "code":    "CÓDIGO_DEL_ERROR",
-  "message": "descripción legible"
-}
-```
-
-| Código | HTTP | Significado |
-|--------|------|-------------|
-| `INVALID_CREDENTIALS` | 401 | Credenciales inválidas |
-| `USER_NOT_FOUND` | 404 | Usuario no encontrado |
-| `USER_EXISTS` | 409 | El email ya está registrado |
-| `USER_INACTIVE` | 401 | Usuario inactivo |
-| `EMAIL_NOT_VERIFIED` | 401 | Email no verificado |
-| `TOKEN_EXPIRED` | 401 | Token expirado |
-| `TOKEN_INVALID` | 401 | Token inválido |
-| `TOKEN_MALFORMED` | 401 | Token malformado |
-| `UNAUTHORIZED` | 401 | No autenticado |
-| `FORBIDDEN` | 403 | Sin permiso suficiente |
-| `INSUFFICIENT_SCOPE` | 403 | Alcance insuficiente |
-| `ORG_NOT_FOUND` | 404 | Organización no encontrada |
-| `PROJECT_NOT_FOUND` | 404 | Proyecto no encontrado |
-| `NOT_MEMBER` | 403 | Usuario no es miembro de la organización |
-| `ROLE_NOT_FOUND` | 404 | Rol no encontrado |
-| `INVALID_TOKEN` | 401 | Token inválido |
-| `NOT_IMPLEMENTED` | 501 | Funcionalidad pendiente |
-| `INTERNAL_ERROR` | 500 | Error interno |
-| `ACCOUNT_NOT_FOUND` | 404 | Cuenta cloud no encontrada |
-| `ACCOUNT_EXISTS` | 409 | Ya existe una cuenta para ese proveedor y suscripción |
-| `RESOURCE_NOT_FOUND` | 404 | Recurso cloud no encontrado |
-| `DATA_SOURCE_NOT_FOUND` | 404 | Fuente de datos (binding) no encontrada |
-| `DATA_SOURCE_EXISTS` | 409 | Ya existe una fuente de datos para ese proyecto y recurso |
-| `INVALID_REQUEST` | 400 | Cuerpo de la solicitud inválido |
-| `CREDENTIALS_UNAVAILABLE` | 400 | La credencial de referencia no se resuelve (falta variable de entorno) |
-| `CONNECTION_FAILED` | 422 | La conexión con el proveedor falló (detalle sin el secreto) |
-| `PROVIDER_UNAVAILABLE` | 503 | El adaptador del proveedor no está disponible en este modo |
-
----
-
-## 12. Headers de trazabilidad
-
-El middleware inyecta y respeta los siguientes headers para trazabilidad transversal (RNF-13):
-
-| Header | Dirección | Descripción |
-|--------|-----------|-------------|
-| `Authorization` | Entrada | `Bearer <access_token>` |
-| `X-Request-ID` | Entrada/Salida | ID de solicitud. Si no se envía, se genera uno automáticamente |
-| `X-Correlation-ID` | Entrada/Salida | ID de correlación para lineage de recomendaciones. Por defecto igual a `X-Request-ID` |
-| `X-Org-ID` | Entrada | ID de organización activa (validado contra membresía) |
-| `X-Project-ID` | Entrada | ID de proyecto activo (validado contra acceso) |
-
----
-
-## 13. Ejemplos completos (PowerShell)
-
-### Flujo completo: registrar → login → verificar permiso
-
-```powershell
-# 1. Registrar usuario
-$regBody = @{
-    email       = "ana@example.com"
-    display_name= "Ana Pérez"
-    password    = "Password123"
-} | ConvertTo-Json
-
-$regResp = curl -X POST http://localhost:8080/auth/register -H "Content-Type: application/json" -d $regBody
-Write-Host "Registro: $($regResp)"
-
-# 2. Login y extraer token
-$loginBody = @{
-    email    = "ana@example.com"
-    password = "Password123"
-} | ConvertTo-Json
-
-$loginResp = curl -X POST http://localhost:8080/auth/login -H "Content-Type: application/json" -d $loginBody | ConvertFrom-Json
-$token = $loginResp.access_token
-Write-Host "Token: $token"
-
-# 3. Verificar permiso
-curl -X POST http://localhost:8080/api/v1/can -H "Authorization: Bearer $token" -H "Content-Type: application/json" -d '{}'
-
-# 4. Health check
-curl http://localhost:8080/healthz
-```
-
-### Flujo máquina a máquina (collector / ML service)
-
-```powershell
-$m2mBody = @{
-    client_id     = "cco-collector"
-    client_secret = "secret"
-    scope         = "metrics:write config:read"
-} | ConvertTo-Json
-
-curl -X POST http://localhost:8080/auth/m2m/token -H "Content-Type: application/json" -d $m2mBody
-```
-
----
-
-## 14. Endpoints pendientes (futuro)
-
-Estos endpoints existen en el código pero solo están registrados cuando se configuran las variables de entorno de OIDC (`CCO_OIDC_ISSUER_URL`, `CCO_OIDC_CLIENT_ID`). Si no están configuradas, responden `404 Not Found` (la ruta no está montada):
-
-- `GET /auth/oidc/login` — intercambio de código de autorización OIDC
-- `GET /auth/oidc/callback` — intercambio de código de autorización OIDC
-
-Ver `docs/04-architecture/decisions/ADR-004-iam-authentication.md` para detalles de los shortcuts y caminos de upgrade.
-
----
-
-## 15. Estructura del repositorio
-
-```
-cloud-cost-optimazer/
-├── API.md                          # ← este documento
-├── README.md
-├── LICENSE
-├── backend/
-│   ├── cmd/cco-app/main.go         # entry point, DI, router
-│   ├── go.mod / go.sum
-│   └── internal/
-│       ├── iam/                    # módulo Identidad y Acceso
-│       │   ├── interfaces.go       # contratos (AuthenticationProvider, TokenValidator, PermissionChecker...)
-│       │   ├── auth.go             # JWT, Argon2id, PermissionEngine, MembershipResolver
-│       │   ├── handlers.go         # handlers HTTP (/auth/*, /healthz)
-│       │   ├── middleware/         # auth middleware, RequirePermission, RequireRole
-│       │   ├── repositories/       # adaptadores GORM (users, roles, permissions, memberships, projects...)
-│       │   ├── adapters/           # OIDC, password, Service Principal, Managed Identity
-│       │   ├── identity_context.go # IdentityContext + context keys
-│       │   ├── errors.go           # domain errors + error codes
-│       │   └── *_test.go           # pruebas unitarias
-│       └── platform/database/      # GORM, drivers, migración SQLite/Postgres
-├── test/
-│   └── iam_integration_test.go     # prueba de integración end-to-end
-├── docs/                           # documentación de arquitectura, requisitos, ADRs, tests
-└── databases/                      # DDL de cco_app y cco_data
-```
-
----
-
-## 15. Estructura del repositorio
 
 Todos los endpoints de esta sección requieren header `Authorization: Bearer <access_token>` y pasan por `AuthMiddleware` + `RequirePermission(recurso, acción)`. Están definidos en `backend/internal/cloud/handlers.go` y resueltos contra `internal/cloud/interfaces.go`.
 
@@ -1051,158 +788,7 @@ curl -X PATCH "http://localhost:8080/api/v1/resource-bindings/$id" -H "Authoriza
 
 ---
 
-## 15. Endpoints del módulo Analítica y Optimización
-
-Todos los endpoints requieren `Authorization: Bearer <access_token>` + permiso `analytics:read` (lectura) o `analytics:write` (cómputo). Están definidos en `backend/internal/analytics/handlers.go`. Si `CCO_DATA_DSN` no está configurado, responden `503 ANALYTICS_STORAGE_UNAVAILABLE`. Si el servicio ML no está disponible, responden `503 ANALYTICS_ML_UNAVAILABLE`.
-
-### POST /api/v1/analytics/snapshots
-
-Dispara el cómputo de feature snapshots para un recurso en un rango temporal. Requiere permiso `analytics:write`.
-
-**Request body:**
-```json
-{
-  "resource_uid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
-  "from": "2026-11-01T00:00:00Z",
-  "to": "2026-11-02T00:00:00Z"
-}
-```
-
-**Response (200 OK):**
-```json
-{ "computed": 24, "resource_uid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" }
-```
-
-### GET /api/v1/analytics/snapshots
-
-Lista feature snapshots computados. Requiere permiso `analytics:read`.
-
-**Query params:** `resource_uid` (req), `period_type` (`1h`|`1d`, def `1h`), `from`, `to` (RFC3339), `limit` (def 1000, máx 10000).
-
-### POST /api/v1/analytics/percentiles
-
-Dispara cómputo de percentiles exactos desde `raw.metric_sample`. Requiere `analytics:write`.
-
-**Request body:**
-```json
-{
-  "resource_uid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
-  "metric_code": "cpu_percent",
-  "from": "2026-11-01T00:00:00Z",
-  "to": "2026-11-02T00:00:00Z",
-  "period_type": "1h"
-}
-```
-
-### GET /api/v1/analytics/percentiles
-
-Lee percentiles exactos de `feat.percentile_statistic`. Query params: `resource_uid`, `metric_code`, `period_type`, `from`, `to`.
-
-### POST /api/v1/analytics/trends
-
-Dispara cómputo de tendencias (cpu_slope, storage_growth). Requiere `analytics:write`.
-
-**Request body:** `{ "resource_uid": "...", "from": "...", "to": "..." }`
-
-### GET /api/v1/analytics/trends
-
-Lee tendencias computadas. Query params: `resource_uid`, `from`, `to`.
-
-### POST /api/v1/analytics/patterns
-
-Dispara detección de patrones de carga (peak hours, frequency, intensity band). Requiere `analytics:write`.
-
-### GET /api/v1/analytics/patterns
-
-Lee patrón detectado. Query params: `resource_uid`, `from`, `to`.
-
-### POST /api/v1/analytics/capacity
-
-Dispara análisis de capacidad (headroom, peak%, growth rate, vcores recomendados). Requiere `analytics:write`.
-
-**Request body:** `{ "resource_uid": "...", "period_type": "1d", "period_start": "..." }`
-
-### GET /api/v1/analytics/capacity
-
-Lee análisis de capacidad. Query params: `resource_uid`, `period_type`, `period_start`.
-
-### POST /api/v1/analytics/costs
-
-Dispara análisis de costos (cost_per_vcore, projected, savings). Requiere `analytics:write`.
-
-### GET /api/v1/analytics/costs
-
-Lee análisis de costos. Query params: `resource_uid`, `from`, `to`.
-
-### POST /api/v1/analytics/des
-
-Dispara cómputo de componentes DES (capacity_e, cost_e, performance_e). Requiere `analytics:write`.
-
-**Request body:** `{ "resource_uid": "...", "period_type": "1d", "period_start": "..." }`
-
-### GET /api/v1/analytics/des
-
-Lee componentes DES. Query params: `resource_uid`, `period_type`, `period_start`.
-
-### POST /api/v1/analytics/datasets
-
-Crea/actualiza un dataset versionado para ML (`ml.training_dataset`). Requiere `analytics:write`.
-
-**Request body:**
-```json
-{
-  "name": "cpu_hourly_v1",
-  "version": 1,
-  "resource_scope": "all",
-  "period_start_utc": "2026-11-01T00:00:00Z",
-  "period_end_utc": "2026-11-30T00:00:00Z",
-  "period_type": "1h",
-  "feature_codes": ["cpu_avg", "cpu_p95", "data_io_avg", "workload_intensity"],
-  "target_column": "cpu_avg",
-  "split_strategy": {"type": "temporal", "train": 0.7, "valid": 0.15, "test": 0.15}
-}
-```
-
-### GET /api/v1/analytics/datasets
-
-Lee especificación de dataset. Query params: `name`, `version`.
-
-### POST /api/v1/analytics/forecasts
-
-Dispara forecasting vía el módulo `ai` (`ai.MLPort`), que llama al servicio Python `forecast.v1` por gRPC. Requiere `analytics:write`. `analytics` mapea errores de `ai` a los suyos (`fromAIError`) para mantener fronteras diferenciables.
-
-**Request body:**
-```json
-{
-  "resource_uid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
-  "target_metric": "cpu_avg",
-  "horizon_steps": 24,
-  "step_unit": "1h",
-  "period_start_utc": "2026-11-13T00:00:00Z"
-}
-```
-
-**Response (200 OK):** `{ "forecast_uid": "uuid" }`
-
-### GET /api/v1/analytics/forecasts
-
-Lee forecasts desde `contract.v_forecast`. Query params: `resource_uid`, `target_metric`, `from`, `to`.
-
-### Códigos de error nuevos
-
-| Código | HTTP | Descripción |
-|--------|------|-------------|
-| `ANALYTICS_NOT_FOUND` | 404 | Recurso/entidad no encontrada |
-| `ANALYTICS_INVALID_QUERY` | 400 | Parámetros inválidos |
-| `ANALYTICS_STORAGE_UNAVAILABLE` | 503 | Falta `CCO_DATA_DSN` |
-| `ANALYTICS_ML_UNAVAILABLE` | 503 | Servicio ML no disponible (mapeado desde `ai.ErrMLUnavailable`) |
-| `ANALYTICS_CONTRACT_MISMATCH` | 409 | Versión de contrato ML incompatible (mapeado desde `ai.ErrContractMismatch`) |
-| `ANALYTICS_LLM_UNAVAILABLE` | 503 | Servicio LLM no disponible (mapeado desde `ai.ErrLLMUnavailable`) |
-```
-
----
-
-## 13. Endpoints del módulo Adquisición y Monitoreo (Adquisición y Monitoreo de Datos)
+## 6. Adquisición y monitoreo
 
 Todos los endpoints requieren `Authorization: Bearer <access_token>` y pasan por `AuthMiddleware` + `RequirePermission(recurso, acción)`. Están definidos en `backend/internal/acquisition/handlers.go`. Los ciclos escriben en `cco_data` (`raw.*`); si `CCO_DATA_DSN` no está configurado, los endpoints responden `503 STORAGE_UNAVAILABLE` y el scheduler no arranca.
 
@@ -1313,7 +899,7 @@ curl -X GET "http://localhost:8080/api/v1/acquisitions/42" -H "Authorization: Be
 
 ---
 
-## 14. Endpoints del módulo Gestión de Datos
+## 7. Gestión de datos
 
 Todos los endpoints son **solo lectura** sobre `cco_data`, requieren `Authorization: Bearer <access_token>` + permiso `data:read`. Están definidos en `backend/internal/data/handlers.go`. Si `CCO_DATA_DSN` no está configurado, responden `503 DATA_STORAGE_UNAVAILABLE`.
 
@@ -1458,7 +1044,191 @@ curl -X GET "http://localhost:8080/api/v1/data/config-snapshots?resource_uid=AAA
 
 ---
 
-## Recommendation Engine (Module 7)
+### GET /api/v1/data/coverage
+
+Disponibilidad y cobertura de una métrica en una ventana (HU-05). Bucketiza las lecturas por hora/día, cuenta huecos y emite estado `sufficient`/`insufficient` contra `min_coverage`. Requiere permiso `data:read`.
+
+**Query params (requeridos):** `resource_uid`, `metric_code`, `from`, `to`. **Opcionales:** `bucket` (`1h`|`1d`, def `1h`), `min_coverage` (float 0–1, def `0.8`).
+
+**Request:**
+```powershell
+$token = "PEGAR_ACCESS_TOKEN_AQUI"
+curl -X GET "http://localhost:8080/api/v1/data/coverage?resource_uid=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE&metric_code=cpu_percent&from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z&bucket=1h&min_coverage=0.8" -H "Authorization: Bearer $token"
+```
+
+**Response (200 OK):**
+```json
+{
+  "bucket": "1h",
+  "windows_total": 24,
+  "windows_with_data": 24,
+  "gaps": 0,
+  "total_readings": 1440,
+  "coverage_ratio": 1.0,
+  "state": "sufficient"
+}
+```
+
+**Errores posibles:** `DATA_INVALID_QUERY` (parámetros), `DATA_NOT_FOUND`, `DATA_STORAGE_UNAVAILABLE`, `401/403`.
+
+## 8. Analítica y optimización
+
+Todos los endpoints requieren `Authorization: Bearer <access_token>` + permiso `analytics:read` (lectura) o `analytics:write` (cómputo). Están definidos en `backend/internal/analytics/handlers.go`. Si `CCO_DATA_DSN` no está configurado, responden `503 ANALYTICS_STORAGE_UNAVAILABLE`. Si el servicio ML no está disponible, responden `503 ANALYTICS_ML_UNAVAILABLE`.
+
+### POST /api/v1/analytics/snapshots
+
+Dispara el cómputo de feature snapshots para un recurso en un rango temporal. Requiere permiso `analytics:write`.
+
+**Request body:**
+```json
+{
+  "resource_uid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+  "from": "2026-11-01T00:00:00Z",
+  "to": "2026-11-02T00:00:00Z"
+}
+```
+
+**Response (200 OK):**
+```json
+{ "computed": 24, "resource_uid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" }
+```
+
+### GET /api/v1/analytics/snapshots
+
+Lista feature snapshots computados. Requiere permiso `analytics:read`.
+
+**Query params:** `resource_uid` (req), `period_type` (`1h`|`1d`, def `1h`), `from`, `to` (RFC3339), `limit` (def 1000, máx 10000).
+
+### POST /api/v1/analytics/percentiles
+
+Dispara cómputo de percentiles exactos desde `raw.metric_sample`. Requiere `analytics:write`.
+
+**Request body:**
+```json
+{
+  "resource_uid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+  "metric_code": "cpu_percent",
+  "from": "2026-11-01T00:00:00Z",
+  "to": "2026-11-02T00:00:00Z",
+  "period_type": "1h"
+}
+```
+
+### GET /api/v1/analytics/percentiles
+
+Lee percentiles exactos de `feat.percentile_statistic`. Query params: `resource_uid`, `metric_code`, `period_type`, `from`, `to`.
+
+### POST /api/v1/analytics/trends
+
+Dispara cómputo de tendencias (cpu_slope, storage_growth). Requiere `analytics:write`.
+
+**Request body:** `{ "resource_uid": "...", "from": "...", "to": "..." }`
+
+### GET /api/v1/analytics/trends
+
+Lee tendencias computadas. Query params: `resource_uid`, `from`, `to`.
+
+### POST /api/v1/analytics/patterns
+
+Dispara detección de patrones de carga (peak hours, frequency, intensity band). Requiere `analytics:write`.
+
+### GET /api/v1/analytics/patterns
+
+Lee patrón detectado. Query params: `resource_uid`, `from`, `to`.
+
+### POST /api/v1/analytics/capacity
+
+Dispara análisis de capacidad (headroom, peak%, growth rate, vcores recomendados). Requiere `analytics:write`.
+
+**Request body:** `{ "resource_uid": "...", "period_type": "1d", "period_start": "..." }`
+
+### GET /api/v1/analytics/capacity
+
+Lee análisis de capacidad. Query params: `resource_uid`, `period_type`, `period_start`.
+
+### POST /api/v1/analytics/costs
+
+Dispara análisis de costos (cost_per_vcore, projected, savings). Requiere `analytics:write`.
+
+### GET /api/v1/analytics/costs
+
+Lee análisis de costos. Query params: `resource_uid`, `from`, `to`.
+
+### POST /api/v1/analytics/des
+
+Dispara cómputo de componentes DES (capacity_e, cost_e, performance_e). Requiere `analytics:write`.
+
+**Request body:** `{ "resource_uid": "...", "period_type": "1d", "period_start": "..." }`
+
+### GET /api/v1/analytics/des
+
+Lee componentes DES. Query params: `resource_uid`, `period_type`, `period_start`.
+
+### POST /api/v1/analytics/datasets
+
+Crea/actualiza un dataset versionado para ML (`ml.training_dataset`). Requiere `analytics:write`.
+
+**Request body:**
+```json
+{
+  "name": "cpu_hourly_v1",
+  "version": 1,
+  "resource_scope": "all",
+  "period_start_utc": "2026-11-01T00:00:00Z",
+  "period_end_utc": "2026-11-30T00:00:00Z",
+  "period_type": "1h",
+  "feature_codes": ["cpu_avg", "cpu_p95", "data_io_avg", "workload_intensity"],
+  "target_column": "cpu_avg",
+  "split_strategy": {"type": "temporal", "train": 0.7, "valid": 0.15, "test": 0.15}
+}
+```
+
+### GET /api/v1/analytics/datasets
+
+Lee especificación de dataset. Query params: `name`, `version`.
+
+### POST /api/v1/analytics/forecasts
+
+En gRPC se admite un paso de 1 hora. `period_start_utc` es la hora a pronosticar; el corte de observaciones es una hora antes. El artefacto debe estar registrado con su corrida de entrenamiento en `cco_data`. Dispara forecasting vía el módulo `ai` (`ai.MLPort`), que llama al servicio Python `forecast.v1` por gRPC. Requiere `analytics:write`. `analytics` mapea errores de `ai` a los suyos (`fromAIError`) para mantener fronteras diferenciables.
+
+**Request body:**
+```json
+{
+  "resource_uid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+  "target_metric": "cpu_avg",
+  "horizon_steps": 1,
+  "step_unit": "1h",
+  "period_start_utc": "2026-11-13T00:00:00Z"
+}
+```
+
+**Response (200 OK):** `{ "forecast_uid": "uuid" }`
+
+### GET /api/v1/analytics/forecasts
+
+Lee forecasts desde `contract.v_forecast`. Query params: `resource_uid`, `target_metric`, `from`, `to`.
+
+### Códigos de error nuevos
+
+| Código | HTTP | Descripción |
+|--------|------|-------------|
+| `ANALYTICS_NOT_FOUND` | 404 | Recurso/entidad no encontrada |
+| `ANALYTICS_INVALID_QUERY` | 400 | Parámetros inválidos |
+| `ANALYTICS_STORAGE_UNAVAILABLE` | 503 | Falta `CCO_DATA_DSN` |
+| `ANALYTICS_ML_UNAVAILABLE` | 503 | Servicio ML no disponible (mapeado desde `ai.ErrMLUnavailable`) |
+| `ANALYTICS_CONTRACT_MISMATCH` | 409 | Versión de contrato ML incompatible (mapeado desde `ai.ErrContractMismatch`) |
+| `ANALYTICS_LLM_UNAVAILABLE` | 503 | Servicio LLM no disponible (mapeado desde `ai.ErrLLMUnavailable`) |
+```
+
+---
+
+### GET /api/v1/ml/models
+
+Requiere `analytics:read`. Lee el registro de `cco_data.ml.model_version` y `ml.training_run`, incluso si gRPC está desactivado. Devuelve `{ "items": [], "count": 0 }` o versiones con `model_version_id`, `training_run_id`, `model_name`, `version`, `framework`, `stage`, `params`, `metrics_summary`, `promoted_at`, `created_at` y `algorithm`. `503 ML_UNAVAILABLE` sin repositorio. La disponibilidad del artefacto en memoria se consulta mediante `GetModelInfo` (gRPC interno).
+
+Los resultados analíticos HTTP usan `snake_case` (tipos compartidos en `frontend/lib/analytics-types.ts`). Los POST de `/analytics` son síncronos; para ejecución duradera se usa `/api/v1/jobs/analytics`. Un valor de percentil ausente es `null`, no cero. Los pronósticos incluyen `forecast_uid`, `resource_uid`, `period_start_utc`, `y_pred`, `y_lower`, `y_upper`, `alpha` y `generated_at`.
+
+## 9. Recomendaciones
 
 El motor genera decisiones declarativas y auditables; no ejecuta cambios sobre recursos. Lee evidencia de Analytics, forecasts mediante su contrato, costos/configuración y precios del catálogo, y persiste escenarios y recomendaciones en `cco_data`. Requiere `CCO_DATA_DSN`; sin esta configuración los endpoints responden `503 RECOMMENDATION_STORAGE_UNAVAILABLE`.
 
@@ -1489,24 +1259,6 @@ Crea una política versionada en el repositorio existente. Requiere `recommendat
 ```
 
 Los umbrales y permisos de la política son decisiones del equipo. El servidor los conserva, los versiona y los aplica; no los infiere de un LLM. `min_cpu_p95_coverage_pct` debe ser mayor que 0 y hasta 100. La cobertura se calcula sobre buckets horarios distintos de CPU p95 con valor, `ObservationCount > 0`, `PeriodType == "1h"` y método disponible. Si el umbral no está configurado, la cobertura no puede calcularse o queda debajo del umbral, el motor se abstiene: `no_action`, estado `insufficient_information`, riesgo `indeterminate`, sin candidato seleccionado ni ahorro de candidato. La respuesta incluye cobertura, numerador/denominador y motivo.
-
-### POST /api/v1/jobs/recommendation
-
-Encola una generación pesada con el worker durable de `jobs`. Requiere `recommendations:write` y devuelve `202 Accepted` con el DTO del job. El actor autenticado se conserva en la ejecución y en la auditoría; no se acepta un actor elegido por el cliente.
-
-```json
-{
-  "resource_uid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-  "policy_uid": "11111111-2222-3333-4444-555555555555",
-  "from": "2026-10-01T00:00:00Z",
-  "to": "2026-11-01T00:00:00Z",
-  "horizon_days": 7,
-  "currency": "USD",
-  "force_refresh": false
-}
-```
-
-La ventana debe ser creciente, `horizon_days` debe estar entre 1 y 365 y `currency` debe ser un código de tres letras mayúsculas. Consulta estado/error del job con `GET /api/v1/jobs/{id}` (`jobs:read`); el job usa el tipo `recommendation:generate`. Cuando el estado sea `completed`, recupera la recomendación persistida con `GET /api/v1/recommendations?resource_uid=...` (`recommendations:read`).
 
 ### POST /api/v1/recommendations
 
@@ -1596,7 +1348,46 @@ Combina la recomendación de `cco_data.opt` con sus eventos de `cco_app.audit.ev
 
 **Response (200 OK):** incluye los identificadores y métricas de la decisión y una lista cronológica de eventos con `event_id`, `action` y `occurred_at`.
 
-### Consultas de auditoría
+## 10. Reportes
+
+Las tres rutas POST de generación requieren `reports:write`, un `X-Project-ID` autorizado y un binding del proyecto con el `resource_uid`. El cuerpo JSON es estricto:
+
+```json
+{
+  "resource_uid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "from": "2026-10-01T00:00:00Z",
+  "to": "2026-11-01T00:00:00Z",
+  "format": "json",
+  "include_audit": false,
+  "include_evidence": true,
+  "include_risks": true,
+  "include_metrics": true,
+  "parameters": { "label": "octubre" }
+}
+```
+
+Formatos: `json`, `csv`, `html`. También admite `title`, `recommendation_uids` (UUID[]) e `include_trace`. Si se especifican ambas banderas de auditoría deben coincidir; `include_trace: true` exige `include_audit: true` y autorización de auditoría. Los metadatos en `parameters` no modifican las opciones validadas.
+
+### POST /api/v1/reports/optimization
+
+Generación síncrona. `201`: `{ "report": { "uid": "...", "status": "completed", "format": "json" }, "artifact": { "uid": "...", "storage_uri": "...", "mime_type": "application/json" } }` (ejemplo abreviado).
+
+### POST /api/v1/reports
+
+Generación asíncrona mediante el worker PostgreSQL. `202`: `job_uid`, `status`, `report_uid`, `created_at`, `report_type`. Usar `job_uid` para estado y cancelación del reporte. La ruta alternativa `POST /api/v1/jobs/report` acepta el mismo cuerpo pero retorna el DTO del job duradero con `id` para `/api/v1/jobs/{id}`.
+
+| Método y ruta | Permiso | Respuesta |
+|---|---|---|
+| `GET /api/v1/reports/{uid}` | `reports:read` | Documento directamente, con `artifact` opcional. |
+| `GET /api/v1/reports/{uid}/status` | `reports:read` | `job_uid`, `status`, `report_uid`, `artifact_uid`, fechas y `error_message`. |
+| `POST /api/v1/reports/{uid}/cancel` | `reports:write` | `job_uid`, `status: cancelled`. |
+| `GET /api/v1/reports/{uid}/artifact` | `reports:export` | Contenido descargable por `report_uid`. |
+
+Errores: `400 PROJECT_REQUIRED` o `INVALID_REPORT_REQUEST`, `403 FORBIDDEN`, `404 REPORT_NOT_FOUND` o `ARTIFACT_NOT_FOUND`, `503 REPORTING_UNAVAILABLE` o `JOBS_UNAVAILABLE`.
+
+## 11. Auditoría
+
+Para filtrar por entidad se usan `entity_type` y `entity_id`, no `resource_uid`. La lista devuelve `items` y `count`.
 
 Las rutas de auditoría requieren autenticación y permiso `audit:read` o un permiso de alcance `audit:read:own` / `audit:read:organization`. `platform_admin` puede consultar todos los eventos; `auditor`, `owner` y `admin` quedan restringidos a la organización activa; el alcance `own` limita la consulta a eventos del usuario actual. Los roles `analyst` y `viewer` no reciben acceso general a estas rutas; pueden consultar trazas mediante el permiso `recommendations:read`.
 
@@ -1609,29 +1400,283 @@ Los límites temporales usan RFC3339 y el rango es `[from, to)`. No se registran
 
 ---
 
-### GET /api/v1/data/coverage
+## 12. Observabilidad y logging
 
-Disponibilidad y cobertura de una métrica en una ventana (HU-05). Bucketiza las lecturas por hora/día, cuenta huecos y emite estado `sufficient`/`insufficient` contra `min_coverage`. Requiere permiso `data:read`.
+El backend emite logs estructurados a `stdout` mediante `log/slog` (estándar de Go 1.22). No hay dependencias externas ni un servicio de logs separado: stdout es la interfaz hacia cualquier colector (Loki, ELK, Fluentd, CloudWatch).
 
-**Query params (requeridos):** `resource_uid`, `metric_code`, `from`, `to`. **Opcionales:** `bucket` (`1h`|`1d`, def `1h`), `min_coverage` (float 0–1, def `0.8`).
+### Variable de entorno
 
-**Request:**
-```powershell
-$token = "PEGAR_ACCESS_TOKEN_AQUI"
-curl -X GET "http://localhost:8080/api/v1/data/coverage?resource_uid=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE&metric_code=cpu_percent&from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z&bucket=1h&min_coverage=0.8" -H "Authorization: Bearer $token"
+| Variable | Valor por defecto | Descripción |
+|----------|------------------|-------------|
+| `CCO_LOG_FORMAT` | (vacío = texto) | `json` para salida JSON; cualquier otro valor produce texto legible |
+
+### Ejemplo de salida (texto)
+
+```
+time=2026-10-30T10:15:05Z level=INFO msg="user registered" user_id=... email=ana@example.com display_name="Ana Pérez" status=active
+time=2026-10-30T10:15:12Z level=INFO msg="authenticated request" request_id=... correlation_id=... user_id=... email=ana@example.com auth_method=password org_id=... org_role=viewer path=/api/v1/can method=POST
+time=2026-10-30T10:15:15Z level=WARN msg="auth failed: token validation error" path=/api/v1/users remote=... error=... code=TOKEN_EXPIRED
 ```
 
-**Response (200 OK):**
+### Ejemplo de salida (JSON, `CCO_LOG_FORMAT=json`)
+
+```json
+{"time":"2026-10-30T10:15:12Z","level":"INFO","msg":"authenticated request","request_id":"...","correlation_id":"...","user_id":"...","email":"ana@example.com","auth_method":"password","org_id":"...","org_role":"viewer","path":"/api/v1/can","method":"POST"}
+```
+
+### Campos obligatorios en logs de autenticación
+
+| Campo | Descripción |
+|-------|-------------|
+| `request_id` | Identificador de solicitud (generado si el cliente no envía `X-Request-ID`) |
+| `correlation_id` | Identificador de correlación para lineage (por defecto igual a `request_id`) |
+| `user_id` | UUID del usuario autenticado |
+| `email` | Correo del usuario |
+| `auth_method` | `password` | Método de autenticación utilizado (solo `password` en Report 1.0) |
+| `org_id` | UUID de la organización activa |
+| `org_role` | `owner`, `admin`, `member` o `viewer` |
+| `project_id` | UUID del proyecto activo (si aplica) |
+| `path` | Ruta HTTP solicitada |
+| `method` | Método HTTP |
+
+### Eventos registrados
+
+- `user registered` — POST /auth/register exitoso
+- `user logged in` — POST /auth/login exitoso
+- `m2m token issued` — POST /auth/m2m/token exitoso
+- `authenticated request` — cada request autenticado que pasa el middleware
+- `auth failed` — fallos de autenticación (credenciales inválidas, usuario inactivo, cuenta bloqueada, formato incorrecto)
+
+### Uso con colector externo
+
+```powershell
+# Producción: salida JSON hacia un colector
+$env:CCO_LOG_FORMAT = "json"
+.\cco-app.exe | tee cco-app.log
+# o redirigir a: fluentd, loki, filebeat, cloudwatch, etc.
+```
+
+**shortcut:** un solo handler global para toda la aplicación; upgrade: handler por módulo con niveles diferentes si el volumen de logs lo justifica (ver ADR-006).
+
+---
+
+## 13. Seguridad de la API
+
+### Resumen de medidas de seguridad
+
+| Medida | Estado | Descripción |
+|--------|--------|-------------|
+| Hash de contraseñas | ✅ Argon2id | `golang.org/x/crypto/argon2`, memory-hard, resistente a GPU/ASIC |
+| Firma JWT | ✅ HS256 | Clave simétrica, TTL 15 min access / 7 días refresh |
+| Refresh token rotation | ✅ Implementado | Revoca el refresh token usado y emite uno nuevo |
+| Rate limiting | ✅ 60 req/min por IP | Ventana deslizante, respuesta 429 al exceder |
+| Account lockout | ✅ 5 intentos / 15 min | Bloqueo temporal por email tras fallos repetidos |
+| Security headers | ✅ Implementado | `nosniff`, `DENY`, `no-referrer`, CSP, HSTS |
+| CORS | ✅ Implementado | Orígenes, métodos y headers controlados |
+| Trazabilidad | ✅ Implementado | `request_id`, `correlation_id` en logs y contexto |
+
+### Hash de contraseñas: Argon2id
+
+Las contraseñas se hashean con **Argon2id** (ganador del Password Hashing Competition 2015), usando `golang.org/x/crypto/argon2`. Es memory-hard, lo que lo hace resistente a ataques con GPU y ASIC.
+
+**Parámetros utilizados:**
+- Memoria: 64 MB
+- Iteraciones: 3
+- Paralelismo: 4 hilos
+- Longitud de clave: 32 bytes
+- Longitud de sal: 16 bytes (aleatoria por contraseña)
+
+**Formato del hash almacenado:** `base64(salt) + "." + base64(hash)`
+
+**shortcut:** Parámetros fijos en código; upgrade: hacer configurables vía variables de entorno y aumentar memoria/iteraciones según evolucione el hardware.
+
+### ¿Qué es más seguro que el actual?
+
+| Componente | Actual (Report 1.0) | Más seguro (upgrade) | Por qué |
+|------------|---------------------|----------------------|---------|
+| Hash de password | Argon2id (64 MB, 3 iter, 4 threads) | Argon2id con memoria >64 MB, más iteraciones, o **scrypt** | Mayor memoria e iteraciones aumentan el costo para atacantes con GPU/ASIC. Scrypt es también memory-hard y estándar IETF RFC 7914. |
+| Firma JWT | HS256 (clave simétrica) | **RS256** (RSA) o **EdDSA/Ed25519** | Firma asimétrica: la clave privada solo firma, la pública verifica. Permite rotación de claves sin compartir secretos entre instancias. |
+| Almacenamiento de refresh tokens | `sync.Map` en memoria | **DB / Redis** con rotación y detección de reuso | Persistencia y detección de uso simultáneo de un mismo refresh token (posible robo). |
+
+### Rate limiting
+
+- **Límite:** 60 requests por minuto por IP.
+- **Ventana:** Deslizante de 60 segundos.
+- **Respuesta:** `429 Too Many Requests` con cuerpo JSON `{"code":"RATE_LIMITED","message":"too many requests, please try again later"}`.
+- **Detección de IP:** Usa `X-Forwarded-For` si está presente, si no `RemoteAddr`.
+
+**shortcut:** Almacenamiento en memoria (`sync.Map`); se reinicia al reiniciar la app. Upgrade: Redis-backed limiter para múltiples instancias.
+
+### Account lockout (bloqueo de cuenta)
+
+- **Umbral:** 5 intentos fallidos de login por email.
+- **Bloqueo:** 15 minutos tras alcanzar el umbral.
+- **Reinicio:** El contador se resetea en login exitoso.
+- **Respuesta durante bloqueo:** `429 Too Many Requests` con mensaje indicando bloqueo temporal.
+
+**shortcut:** Almacenamiento en memoria; no sobrevive reinicios. Upgrade: persistir en DB/Redis con coordinación distribuida.
+
+### Security headers aplicados a todas las respuestas
+
+| Header | Valor | Propósito |
+|--------|-------|-----------|
+| `X-Content-Type-Options` | `nosniff` | Evita que el navegador infiera el MIME type |
+| `X-Frame-Options` | `DENY` | Evita clickjacking (no se puede incrustar en iframes) |
+| `Referrer-Policy` | `no-referrer` | No envía información de referencia a otros sitios |
+| `Content-Security-Policy` | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'` | Restringe fuentes de contenido cargable |
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` | Fuerza HTTPS en navegadores que lo soporten |
+
+**shortcut:** CSP permisiva para desarrollo; upgrade: endurecer directivas CSP para producción.
+
+### CORS
+
+- `Access-Control-Allow-Origin: *` (todos los orígenes en dev)
+- Métodos permitidos: GET, POST, OPTIONS, PUT, DELETE
+- Headers permitidos: Authorization, Content-Type, X-Request-ID, X-Correlation-ID, X-Org-ID, X-Project-ID
+
+**shortcut:** Permite todos los orígenes; upgrade: restringir a dominios explícitos en producción.
+
+---
+
+## 14. Códigos de error
+
+Todos los errores devuelven JSON con formato:
 ```json
 {
-  "bucket": "1h",
-  "windows_total": 24,
-  "windows_with_data": 24,
-  "gaps": 0,
-  "total_readings": 1440,
-  "coverage_ratio": 1.0,
-  "state": "sufficient"
+  "code":    "CÓDIGO_DEL_ERROR",
+  "message": "descripción legible"
 }
 ```
 
-**Errores posibles:** `DATA_INVALID_QUERY` (parámetros), `DATA_NOT_FOUND`, `DATA_STORAGE_UNAVAILABLE`, `401/403`.
+| Código | HTTP | Significado |
+|--------|------|-------------|
+| `INVALID_CREDENTIALS` | 401 | Credenciales inválidas |
+| `USER_NOT_FOUND` | 404 | Usuario no encontrado |
+| `USER_EXISTS` | 409 | El email ya está registrado |
+| `USER_INACTIVE` | 401 | Usuario inactivo |
+| `EMAIL_NOT_VERIFIED` | 401 | Email no verificado |
+| `TOKEN_EXPIRED` | 401 | Token expirado |
+| `TOKEN_INVALID` | 401 | Token inválido |
+| `TOKEN_MALFORMED` | 401 | Token malformado |
+| `UNAUTHORIZED` | 401 | No autenticado |
+| `FORBIDDEN` | 403 | Sin permiso suficiente |
+| `INSUFFICIENT_SCOPE` | 403 | Alcance insuficiente |
+| `ORG_NOT_FOUND` | 404 | Organización no encontrada |
+| `PROJECT_NOT_FOUND` | 404 | Proyecto no encontrado |
+| `NOT_MEMBER` | 403 | Usuario no es miembro de la organización |
+| `ROLE_NOT_FOUND` | 404 | Rol no encontrado |
+| `INVALID_TOKEN` | 401 | Token inválido |
+| `NOT_IMPLEMENTED` | 501 | Funcionalidad pendiente |
+| `INTERNAL_ERROR` | 500 | Error interno |
+| `ACCOUNT_NOT_FOUND` | 404 | Cuenta cloud no encontrada |
+| `ACCOUNT_EXISTS` | 409 | Ya existe una cuenta para ese proveedor y suscripción |
+| `RESOURCE_NOT_FOUND` | 404 | Recurso cloud no encontrado |
+| `DATA_SOURCE_NOT_FOUND` | 404 | Fuente de datos (binding) no encontrada |
+| `DATA_SOURCE_EXISTS` | 409 | Ya existe una fuente de datos para ese proyecto y recurso |
+| `INVALID_REQUEST` | 400 | Cuerpo de la solicitud inválido |
+| `CREDENTIALS_UNAVAILABLE` | 400 | La credencial de referencia no se resuelve (falta variable de entorno) |
+| `CONNECTION_FAILED` | 422 | La conexión con el proveedor falló (detalle sin el secreto) |
+| `PROVIDER_UNAVAILABLE` | 503 | El adaptador del proveedor no está disponible en este modo |
+
+---
+
+## 15. Headers de trazabilidad
+
+El middleware inyecta y respeta los siguientes headers para trazabilidad transversal (RNF-13):
+
+| Header | Dirección | Descripción |
+|--------|-----------|-------------|
+| `Authorization` | Entrada | `Bearer <access_token>` |
+| `X-Request-ID` | Entrada/Salida | ID de solicitud. Si no se envía, se genera uno automáticamente |
+| `X-Correlation-ID` | Entrada/Salida | ID de correlación para lineage de recomendaciones. Por defecto igual a `X-Request-ID` |
+| `X-Org-ID` | Entrada | ID de organización activa (validado contra membresía) |
+| `X-Project-ID` | Entrada | ID de proyecto activo (validado contra acceso) |
+
+---
+
+## 16. Ejemplos completos (PowerShell)
+
+### Flujo completo: registrar → login → verificar permiso
+
+```powershell
+# 1. Registrar usuario
+$regBody = @{
+    email       = "ana@example.com"
+    display_name= "Ana Pérez"
+    password    = "Password123"
+} | ConvertTo-Json
+
+$regResp = curl -X POST http://localhost:8080/auth/register -H "Content-Type: application/json" -d $regBody
+Write-Host "Registro: $($regResp)"
+
+# 2. Login y extraer token
+$loginBody = @{
+    email    = "ana@example.com"
+    password = "Password123"
+} | ConvertTo-Json
+
+$loginResp = curl -X POST http://localhost:8080/auth/login -H "Content-Type: application/json" -d $loginBody | ConvertFrom-Json
+$token = $loginResp.access_token
+Write-Host "Token: $token"
+
+# 3. Verificar permiso
+curl -X POST http://localhost:8080/api/v1/can -H "Authorization: Bearer $token" -H "Content-Type: application/json" -d '{}'
+
+# 4. Health check
+curl http://localhost:8080/healthz
+```
+
+### Flujo máquina a máquina (collector / ML service)
+
+```powershell
+$m2mBody = @{
+    client_id     = "cco-collector"
+    client_secret = "secret"
+    scope         = "metrics:write config:read"
+} | ConvertTo-Json
+
+curl -X POST http://localhost:8080/auth/m2m/token -H "Content-Type: application/json" -d $m2mBody
+```
+
+---
+
+## 17. Rutas opcionales OIDC
+
+Estos endpoints existen en el código pero solo están registrados cuando se configuran las variables de entorno de OIDC (`CCO_OIDC_ISSUER_URL`, `CCO_OIDC_CLIENT_ID`). Si no están configuradas, responden `404 Not Found` (la ruta no está montada):
+
+- `GET /auth/oidc/login` — intercambio de código de autorización OIDC
+- `GET /auth/oidc/callback` — intercambio de código de autorización OIDC
+
+Ver `docs/04-architecture/decisions/ADR-004-iam-authentication.md` para detalles de los shortcuts y caminos de upgrade.
+
+---
+
+## 18. Estructura del repositorio
+
+```
+cloud-cost-optimazer/
+├── API.md                          # ← este documento
+├── README.md
+├── LICENSE
+├── backend/
+│   ├── cmd/cco-app/main.go         # entry point, DI, router
+│   ├── go.mod / go.sum
+│   └── internal/
+│       ├── iam/                    # módulo Identidad y Acceso
+│       │   ├── interfaces.go       # contratos (AuthenticationProvider, TokenValidator, PermissionChecker...)
+│       │   ├── auth.go             # JWT, Argon2id, PermissionEngine, MembershipResolver
+│       │   ├── handlers.go         # handlers HTTP (/auth/*, /healthz)
+│       │   ├── middleware/         # auth middleware, RequirePermission, RequireRole
+│       │   ├── repositories/       # adaptadores GORM (users, roles, permissions, memberships, projects...)
+│       │   ├── adapters/           # OIDC, password, Service Principal, Managed Identity
+│       │   ├── identity_context.go # IdentityContext + context keys
+│       │   ├── errors.go           # domain errors + error codes
+│       │   └── *_test.go           # pruebas unitarias
+│       └── platform/database/      # GORM, drivers, migración SQLite/Postgres
+├── test/
+│   └── iam_integration_test.go     # prueba de integración end-to-end
+├── docs/                           # documentación de arquitectura, requisitos, ADRs, tests
+└── databases/                      # DDL de cco_app y cco_data
+```
+
+---
