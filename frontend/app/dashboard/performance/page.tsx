@@ -71,11 +71,11 @@ export default function PerformancePage() {
       .then((res) => setDataResult(res))
       .catch((err) => setDataResult({ data: null, source: null, status: 'error', error: err?.message ?? 'Unknown error' }))
 
-    getPerfSummary().then((res) => setPerfSummaryResult(res))
-    getReliabilityEvents().then((res) => setReliabilityEventsResult(res))
+    getPerfSummary().then(setPerfSummaryResult).catch(console.error)
+    getReliabilityEvents().then(setReliabilityEventsResult).catch(console.error)
   }, [resourceUid, timeRange])
 
-  const end = timeRange ? new Date(timeRange.to).getTime() : NaN
+  const end = timeRange ? new Date(timeRange.to).getTime() : Number.NaN
   const shownData = dataResult.data?.filter((point) => {
     const timestamp = new Date(point.timestamp).getTime()
     return timestamp >= end - hours * 60 * 60 * 1000 && timestamp <= end

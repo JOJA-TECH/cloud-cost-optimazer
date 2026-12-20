@@ -74,9 +74,9 @@ export default function OverviewPage() {
   }, [resourceUid, timeRange])
 
   useEffect(() => {
-    getKpis().then((res) => setKpisResult(res))
-    getDataQuality().then((res) => setDataQualityResult(res))
-    getRecommendationSummary().then((res) => setRecResult(res))
+    getKpis().then(setKpisResult).catch(console.error)
+    getDataQuality().then(setDataQualityResult).catch(console.error)
+    getRecommendationSummary().then(setRecResult).catch(console.error)
   }, [])
 
   const currentRecommendation = recResult.status === 'ready' ? recResult.data : null

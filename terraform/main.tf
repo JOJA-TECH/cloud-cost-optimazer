@@ -9,10 +9,6 @@ terraform {
       source  = "hashicorp/azurerm"
       version = "~> 3.0"
     }
-    random = {
-      source  = "hashicorp/random"
-      version = "~> 3.0"
-    }
   }
 }
 
@@ -28,89 +24,69 @@ provider "azurerm" {
 resource "azurerm_resource_group" "e2e" {
   name     = var.resource_group_name
   location = var.location
-  tags = var.tags
+  tags     = local.tags
 }
 
 # =============================================================================
 # Azure SQL Server
 # =============================================================================
 resource "azurerm_mssql_server" "e2e" {
-  name                         = var.sql_server_name
-  resource_group_name          = azurerm_resource_group.e2e.name
-  location                     = var.location
-  administrator_login          = var.sql_administrator_login
-  administrator_login_password = var.sql_administrator_password
-  version                      = "12.0"  # SQL Server 2019 (Azure SQL Database)
-  min_tls_version              = "1.2"
-  public_network_access_enabled = true
+  name                          = var.sql_server_name
+  resource_group_name           = azurerm_resource_group.e2e.name
+  location                      = var.location
+  administrator_login           = var.sql_administrator_login
+  administrator_login_password  = var.sql_administrator_password
+  version                       = "12.0" # SQL Server 2019 (Azure SQL Database)
+  minimum_tls_version           = "1.2"
+  public_network_access_enabled = false
 
-  tags = var.tags
+  identity {
+    type = "SystemAssigned"
+  }
+
+  tags = local.tags
 }
 
 # =============================================================================
 # Azure SQL Database (serverless GP_S_Gen5_1)
 # =============================================================================
 resource "azurerm_mssql_database" "e2e" {
-  name                = var.sql_database_name
-  resource_group_name = azurerm_resource_group.e2e.name
-  location            = var.location
-  server_name         = azurerm_mssql_server.e2e.name
-  sku_name            = var.sku_name
-  sku_tier            = var.sku_tier
-  sku_family          = var.sku_family
-  sku_capacity        = var.sku_capacity
-  max_size_gb         = 32
-  collation           = "SQL_Latin1_General_CP1_CI_AS"
+  name        = var.sql_database_name
+  server_id   = azurerm_mssql_server.e2e.id
+  sku_name    = var.sku_name
+  max_size_gb = 32
+  collation   = "SQL_Latin1_General_CP1_CI_AS"
 
-  threat_detection_policy {
-    state                 = "Disabled"
-    storage_account_access_key = ""
-    storage_endpoint      = ""
-    retention_days        = 0
-  }
-
-  tags = var.tags
-}
-
-# =============================================================================
-# Firewall rule: permitir acceso desde cualquier IP (solo para pruebas E2E)
-# En producción, restringir a IPs específicas
-# =============================================================================
-resource "azurerm_mssql_server_firewall_rule" "e2e_allow_all" {
-  name                = "AllowE2ETesting"
-  resource_group_name = azurerm_resource_group.e2e.name
-  server_name         = azurerm_mssql_server.e2e.name
-  start_ip_address    = var.firewall_start_ip
-  end_ip_address      = var.firewall_end_ip
+  tags = local.tags
 }
 
 # =============================================================================
 # Outputs
 # =============================================================================
 output "sql_server_name" {
-  value     = azurerm_mssql_server.e2e.name
+  value       = azurerm_mssql_server.e2e.name
   description = "Nombre del servidor Azure SQL"
 }
 
 output "sql_server_fully_qualified_domain_name" {
-  value     = azurerm_mssql_server.e2e.fully_qualified_domain_name
+  value       = azurerm_mssql_server.e2e.fully_qualified_domain_name
   description = "FQDN del servidor Azure SQL"
 }
 
 output "sql_database_name" {
-  value     = azurerm_mssql_database.e2e.name
+  value       = azurerm_mssql_database.e2e.name
   description = "Nombre de la base de datos"
 }
 
 output "sql_resource_id" {
-  value     = azurerm_mssql_database.e2e.id
+  value       = azurerm_mssql_database.e2e.id
   description = "Resource ID completo de la base de datos"
 }
 
 output "resource_group_name" {
-  value     = azurerm_resource_group.e2e.name
+  value = azurerm_resource_group.e2e.name
 }
 
 output "location" {
-  value     = azurerm_resource_group.e2e.location
+  value = azurerm_resource_group.e2e.location
 }

@@ -15,7 +15,6 @@ import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
 
 import joblib
 import numpy as np
@@ -85,10 +84,12 @@ STEP_UNIT = "1h"
 
 
 def _load_features(dsn: str, resource_uid: str, hours: int) -> pd.DataFrame:
-    with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
+    with (
+        psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            """
                 select f.resource_id, f.period_start_utc,
                        f.cpu_avg, f.cpu_max, f.data_io_avg, f.log_write_avg,
                        f.sessions_avg, f.workers_avg, f.storage_used_pct,
@@ -103,10 +104,10 @@ def _load_features(dsn: str, resource_uid: str, hours: int) -> pd.DataFrame:
                 order by f.period_start_utc desc
                 limit %s
                 """,
-                (resource_uid, hours),
-            )
-            cols = [d.name for d in cur.description]
-            rows = cur.fetchall()
+            (resource_uid, hours),
+        )
+        cols = [d.name for d in cur.description]
+        rows = cur.fetchall()
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows, columns=cols)
@@ -182,7 +183,6 @@ def _compute_dataset_hash(
     values, ensuring that any change in the underlying data produces a
     different hash. This enables point-in-time integrity verification.
     """
-    import hashlib
 
     # Serialize X and y deterministically (sort by index, include column names).
     X_serialized = X[feature_cols].to_csv(index=False)
@@ -208,7 +208,7 @@ def train_model(
     model_version: str,
     algorithm: str = "random_forest",
     hours: int = 720,
-    model_dir: str | Path = None,
+    model_dir: str | Path | None = None,
     dsn: str = DSN,
 ) -> dict:
     """Train a model and register it in ml.training_run / ml.model_version.
@@ -220,29 +220,31 @@ def train_model(
     training is rejected (versions are immutable).
     """
     if model_dir is None:
-        model_dir = Path(os.environ.get("FORECAST_MODEL_DIR", "/tmp/forecast_models"))
+        model_dir = Path(os.environ.get("FORECAST_MODEL_DIR") or Path.home() / ".local/share/cco/models")
     model_dir = Path(model_dir)
 
     # Check if model already exists (versions are immutable).
-    with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
+    with (
+        psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            """
                 select mv.model_version_id, mv.stage
                 from ml.model_version mv
                 where mv.model_name = %s and mv.version = %s
                 """,
-                (
-                    model_name,
-                    int(model_version.split(".")[0]) if model_version else 1,
-                ),
-            )
-            existing_model = cur.fetchone()
-            if existing_model is not None:
-                raise ValueError(
-                    f"model {model_name} version {int(model_version.split('.')[0]) if model_version else 1} already exists "
+            (
+                model_name,
+                int(model_version.split(".")[0]) if model_version else 1,
+            ),
+        )
+        existing_model = cur.fetchone()
+        if existing_model is not None:
+            raise ValueError(
+                f"model {model_name} version {int(model_version.split('.')[0]) if model_version else 1} already exists "
                     f"(stage={existing_model[1]}). Model versions are immutable; use a new version."
-                )
+            )
 
     df = _load_features(dsn, resource_uid, hours)
     if df.empty or len(df) < 20:
@@ -309,7 +311,7 @@ def train_model(
         "period_type": "1h",
         "feature_list": feature_cols,
         "trained_at": datetime.now(UTC).isoformat(),
-        "training_rows": int(len(X)),
+        "training_rows": len(X),
         "eval_mae": mae,
         "prediction_interval": None,
     }
@@ -321,47 +323,49 @@ def train_model(
     # already exists, the content hash must match, otherwise training
     # is rejected (no silent retraining on different data).
     dataset_id = None
-    with psycopg.connect(dsn, autocommit=False, connect_timeout=10) as conn:
-        with conn.cursor() as cur:
-            # Check if a dataset spec with same name/version already exists.
-            cur.execute(
-                """
+    with (
+        psycopg.connect(dsn, autocommit=False, connect_timeout=10) as conn,
+        conn.cursor() as cur,
+    ):
+        # Check if a dataset spec with same name/version already exists.
+        cur.execute(
+            """
                 select dataset_hash
                 from ml.training_dataset
                 where name = %s and version = %s
                 """,
+            (
+                model_name,
+                int(model_version.split(".")[0]) if model_version else 1,
+            ),
+        )
+        existing = cur.fetchone()
+        if existing is not None:
+            registered_hash = existing[0]
+            if registered_hash is not None and registered_hash != dataset_hash:
+                conn.rollback()
+                raise ValueError(
+                    f"dataset_hash mismatch for {model_name} v{int(model_version.split('.')[0]) if model_version else 1}: "
+                        f"registered={registered_hash}, computed={dataset_hash}. "
+                        f"Refusing to train on different data without explicit dataset reset."
+                )
+            # Hash matches: reuse existing dataset_id.
+            cur.execute(
+                """
+                    select dataset_id
+                    from ml.training_dataset
+                    where name = %s and version = %s
+                    """,
                 (
                     model_name,
                     int(model_version.split(".")[0]) if model_version else 1,
                 ),
             )
-            existing = cur.fetchone()
-            if existing is not None:
-                registered_hash = existing[0]
-                if registered_hash is not None and registered_hash != dataset_hash:
-                    conn.rollback()
-                    raise ValueError(
-                        f"dataset_hash mismatch for {model_name} v{int(model_version.split('.')[0]) if model_version else 1}: "
-                        f"registered={registered_hash}, computed={dataset_hash}. "
-                        f"Refusing to train on different data without explicit dataset reset."
-                    )
-                # Hash matches: reuse existing dataset_id.
-                cur.execute(
-                    """
-                    select dataset_id
-                    from ml.training_dataset
-                    where name = %s and version = %s
-                    """,
-                    (
-                        model_name,
-                        int(model_version.split(".")[0]) if model_version else 1,
-                    ),
-                )
-                dataset_id = cur.fetchone()[0]
-            else:
-                # Insert new dataset spec with the computed content hash.
-                cur.execute(
-                    """
+            dataset_id = cur.fetchone()[0]
+        else:
+            # Insert new dataset spec with the computed content hash.
+            cur.execute(
+                """
                     insert into ml.training_dataset (
                         name, version, resource_scope, period_start_utc,
                         period_end_utc, period_type, feature_codes, target_column,
@@ -370,26 +374,26 @@ def train_model(
                     values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     returning dataset_id
                     """,
-                    (
-                        model_name,
-                        int(model_version.split(".")[0]) if model_version else 1,
-                        resource_uid,
-                        df["period_start_utc"].min(),
-                        df["period_start_utc"].max(),
-                        "1h",
-                        feature_cols,
-                        target,
-                        len(X),
-                        json.dumps({"type": "temporal", "train": 0.85, "eval": 0.15}),
-                        dataset_hash,
-                        "training-service",
-                    ),
-                )
-                dataset_id = cur.fetchone()[0]
+                (
+                    model_name,
+                    int(model_version.split(".")[0]) if model_version else 1,
+                    resource_uid,
+                    df["period_start_utc"].min(),
+                    df["period_start_utc"].max(),
+                    "1h",
+                    feature_cols,
+                    target,
+                    len(X),
+                    json.dumps({"type": "temporal", "train": 0.85, "eval": 0.15}),
+                    dataset_hash,
+                    "training-service",
+                ),
+            )
+            dataset_id = cur.fetchone()[0]
 
-            # Register training run.
-            cur.execute(
-                """
+        # Register training run.
+        cur.execute(
+            """
                 insert into ml.training_run (
                     experiment_id, dataset_id, algorithm, algorithm_params,
                     status, trained_by, artifact_uri, notes
@@ -397,22 +401,22 @@ def train_model(
                 values (%s, %s, %s, %s, %s, %s, %s, %s)
                 returning training_run_id
                 """,
-                (
-                    None,
-                    dataset_id,
-                    algorithm,
-                    json.dumps({"max_depth": 4, "min_samples_leaf": 4}),
-                    "succeeded",
-                    "training-service",
-                    str(artefact_path),
-                    json.dumps({"mae": mae, "rows": len(X)}),
-                ),
-            )
-            run_id_db = cur.fetchone()[0]
+            (
+                None,
+                dataset_id,
+                algorithm,
+                json.dumps({"max_depth": 4, "min_samples_leaf": 4}),
+                "succeeded",
+                "training-service",
+                str(artefact_path),
+                json.dumps({"mae": mae, "rows": len(X)}),
+            ),
+        )
+        run_id_db = cur.fetchone()[0]
 
-            # Register model version.
-            cur.execute(
-                """
+        # Register model version.
+        cur.execute(
+            """
                 insert into ml.model_version (
                     training_run_id, model_name, version, framework, stage,
                     params, metrics_summary, promoted_at
@@ -420,19 +424,19 @@ def train_model(
                 values (%s, %s, %s, %s, %s, %s, %s, %s)
                 returning model_version_id
                 """,
-                (
-                    run_id_db,
-                    model_name,
-                    int(model_version.split(".")[0]) if model_version else 1,
-                    "scikit-learn",
-                    "candidate",
-                    json.dumps({}),
-                    json.dumps({"mae": mae}),
-                    None,
-                ),
-            )
-            model_version_id = cur.fetchone()[0]
-            conn.commit()
+            (
+                run_id_db,
+                model_name,
+                int(model_version.split(".")[0]) if model_version else 1,
+                "scikit-learn",
+                "candidate",
+                json.dumps({}),
+                json.dumps({"mae": mae}),
+                None,
+            ),
+        )
+        model_version_id = cur.fetchone()[0]
+        conn.commit()
 
     # Update metadata with dataset_hash.
     metadata["dataset_hash"] = dataset_hash
@@ -462,10 +466,12 @@ def train_model(
 
 def list_models(dsn: str = DSN) -> list[dict]:
     """List model versions from ml.model_version (leaderboard)."""
-    with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
+    with (
+        psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            """
                 select mv.model_version_id, mv.training_run_id, mv.model_name,
                        mv.version, mv.framework, mv.stage, mv.params,
                        mv.metrics_summary, mv.promoted_at, mv.created_at,
@@ -474,9 +480,9 @@ def list_models(dsn: str = DSN) -> list[dict]:
                 left join ml.training_run tr on tr.training_run_id = mv.training_run_id
                 order by mv.model_name, mv.version
                 """
-            )
-            cols = [d.name for d in cur.description]
-            return [dict(zip(cols, row)) for row in cur.fetchall()]
+        )
+        cols = [d.name for d in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
 def promote_model(
@@ -496,47 +502,49 @@ def promote_model(
     (default behavior, not recommended for production).
     """
     version_int = int(model_version.split(".")[0])
-    with psycopg.connect(dsn, autocommit=False, connect_timeout=10) as conn:
-        with conn.cursor() as cur:
-            # Check promotion eligibility via ml.can_promote function.
-            cur.execute(
-                "select * from ml.can_promote(%s, %s)",
-                (model_name, version_int),
+    with (
+        psycopg.connect(dsn, autocommit=False, connect_timeout=10) as conn,
+        conn.cursor() as cur,
+    ):
+        # Check promotion eligibility via ml.can_promote function.
+        cur.execute(
+            "select * from ml.can_promote(%s, %s)",
+            (model_name, version_int),
+        )
+        eligible, reason = cur.fetchone()
+        if not eligible:
+            conn.rollback()
+            raise ValueError(
+                f"model {model_name} version {model_version} not eligible for promotion: {reason}"
             )
-            eligible, reason = cur.fetchone()
-            if not eligible:
-                conn.rollback()
-                raise ValueError(
-                    f"model {model_name} version {model_version} not eligible for promotion: {reason}"
-                )
 
-            # Archive current champion for this model_name.
-            cur.execute(
-                """
+        # Archive current champion for this model_name.
+        cur.execute(
+            """
                 update ml.model_version
                 set stage = 'archived'
                 where model_name = %s and stage = 'champion'
                 """,
-                (model_name,),
-            )
-            # Promote the requested version.
-            cur.execute(
-                """
+            (model_name,),
+        )
+        # Promote the requested version.
+        cur.execute(
+            """
                 update ml.model_version
                 set stage = 'champion', promoted_at = now()
                 where model_name = %s and version = %s
                 returning model_version_id
                 """,
-                (model_name, version_int),
+            (model_name, version_int),
+        )
+        row = cur.fetchone()
+        if row is None:
+            conn.rollback()
+            raise ValueError(
+                f"model {model_name} version {model_version} not found"
             )
-            row = cur.fetchone()
-            if row is None:
-                conn.rollback()
-                raise ValueError(
-                    f"model {model_name} version {model_version} not found"
-                )
-            model_version_id = row[0]
-            conn.commit()
+        model_version_id = row[0]
+        conn.commit()
     return {
         "model_name": model_name,
         "model_version": model_version,

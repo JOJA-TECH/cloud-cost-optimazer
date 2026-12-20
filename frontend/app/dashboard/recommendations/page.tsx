@@ -67,6 +67,9 @@ export default function RecommendationsPage() {
         setR(null)
         setEvidence([])
       }
+    }).catch((cause: unknown) => {
+      setRecStatus('error')
+      setRecError(cause instanceof Error ? cause.message : 'Could not load recommendations.')
     })
   }, [])
 

@@ -37,11 +37,11 @@ export default function DiagnosticsPage() {
     getTopQueries().then((res) => {
       setTopQueries(res.data ?? [])
       setTopQueriesResult(res)
-    })
+    }).catch(console.error)
     getWaitCategories().then((res) => {
       setWaitCategories(res.data ?? [])
       setWaitCategoriesResult(res)
-    })
+    }).catch(console.error)
   }, [resourceUid, timeRange])
 
   return (

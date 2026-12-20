@@ -6,7 +6,7 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
-  allowedDevOrigins: ['localhost', '192.168.128.5'],
+  allowedDevOrigins: ['localhost', ...(process.env.DEV_ORIGIN ? [process.env.DEV_ORIGIN] : [])],
 }
 
 export default nextConfig

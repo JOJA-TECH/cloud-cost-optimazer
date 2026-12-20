@@ -65,9 +65,9 @@ func (r *permissionRepository) ListPermissionsByRole(ctx context.Context, roleID
 	var models []database.PermissionModel
 	err := r.db.WithContext(ctx).
 		Table(database.TableName(r.db, "iam", "permissions")).
-		Joins("JOIN "+database.TableName(r.db, "iam", "role_permissions")+" ON permission_id = permissions.permission_id").
-		Where("role_id = ?", roleID).
-		Order("permission_id").
+		Joins("JOIN "+database.TableName(r.db, "iam", "role_permissions")+" AS rp ON rp.permission_id = permissions.permission_id").
+		Where("rp.role_id = ?", roleID).
+		Order("permissions.permission_id").
 		Find(&models).Error
 	if err != nil {
 		return nil, err

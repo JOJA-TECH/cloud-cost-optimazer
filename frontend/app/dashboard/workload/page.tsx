@@ -44,10 +44,13 @@ export default function WorkloadPage() {
     }
     getWorkloadHourly()
       .then((res) => { setWorkloadHourly(res.data ?? []); setHourlyResult(res) })
+      .catch(console.error)
     getWorkloadClassification()
       .then(setClsResult)
+      .catch(console.error)
     getWorkloadPatterns()
       .then((res) => setWorkloadPatterns(res.data ?? []))
+      .catch(console.error)
   }, [resourceUid, timeRange])
 
   const cls = clsResult.data

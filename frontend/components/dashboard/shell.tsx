@@ -142,7 +142,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
       {/* Mobile drawer */}
       {mobileOpen && (
         <div className="fixed inset-0 z-50 md:hidden">
-          <div className="absolute inset-0 bg-black/50" onClick={() => setMobileOpen(false)} />
+          <button type="button" aria-label="Dismiss navigation" className="absolute inset-0 bg-black/50" onClick={() => setMobileOpen(false)} />
           <aside className="absolute left-0 top-0 flex h-full w-64 flex-col bg-sidebar">
             <div className="flex items-center justify-between px-4 py-3">
               <span className="text-sm font-semibold text-white">Menu</span>
@@ -338,7 +338,12 @@ function TopBar({
             </span>
           )}
         </div>
-        <ChevronDownIcon className="size-3.5 text-muted-foreground" />
+        {cloudResources.length > 1 && (
+          <button type="button" aria-label="Select database" aria-expanded={resourceDropdownOpen}
+            onClick={() => setResourceDropdownOpen(!resourceDropdownOpen)}>
+            <ChevronDownIcon className="size-3.5 text-muted-foreground" />
+          </button>
+        )}
         {cloudResources.length > 1 && (
           <div
             className={cn(

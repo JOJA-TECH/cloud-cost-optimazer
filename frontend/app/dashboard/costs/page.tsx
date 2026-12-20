@@ -58,14 +58,12 @@ export default function CostsPage() {
     }
     setDailyResult({ data: null, source: null, status: 'loading', error: null })
     setComponentsResult({ data: null, source: null, status: 'loading', error: null })
-    getCostDaily(resourceUid, timeRange.from, timeRange.to).then(setDailyResult)
-    getCostComponents(resourceUid, timeRange.from, timeRange.to).then(setComponentsResult)
+    getCostDaily(resourceUid, timeRange.from, timeRange.to).then(setDailyResult).catch(console.error)
+    getCostComponents(resourceUid, timeRange.from, timeRange.to).then(setComponentsResult).catch(console.error)
   }, [resourceUid, timeRange])
 
   useEffect(() => {
-    getKpis().then((res) => {
-      setKpisResult(res)
-    })
+    getKpis().then(setKpisResult).catch(console.error)
   }, [])
 
   const costDaily = dailyResult.data ?? []

@@ -80,7 +80,7 @@ def grid_catalogue(seed: int = 42) -> list[ModelSpec]:
             full = dict(params)
             if kind in ("random_forest", "gradient_boosting"):
                 full["random_state"] = seed
-            specs.append(ModelSpec(_config_name(kind, params), kind, full))
+            specs.append(ModelSpec(kind, full, configuration=_config_name(kind, params)))
     return specs
 
 
@@ -225,7 +225,7 @@ class CVResult:
     def as_row(self) -> dict[str, Any]:
         row: dict[str, Any] = {
             "name": self.candidate.name,
-            "kind": self.candidate.spec.kind,
+            "kind": self.candidate.spec.family,
             "params": json.dumps(self.candidate.spec.params, sort_keys=True),
             "target_transform": self.candidate.transform_name,
             "n_folds": len(self.fold_maes),

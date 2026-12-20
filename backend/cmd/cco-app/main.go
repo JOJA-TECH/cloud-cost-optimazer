@@ -154,6 +154,10 @@ func (r *compositeRepo) CheckUserProjectAccess(ctx context.Context, userID, proj
 }
 
 func main() {
+	runServer((*http.Server).ListenAndServe)
+}
+
+func runServer(serve func(*http.Server) error) {
 	ctx := context.Background()
 
 	// ── Database ──────────────────────────────────────────────────────────
@@ -434,6 +438,457 @@ func main() {
 		SQLUser:          os.Getenv("CCO_ACQ_SQL_USER"),
 		SQLPassword:      os.Getenv("CCO_ACQ_SQL_PASSWORD"),
 	})
+	registerWorkers(jw, acqSvc, reportService, analyticsSvc, recommendationSvc, mlClient)
+
+	// wg tracks background workers/schedulers so shutdown can wait for them
+	// to finish (bounded by CCO_SHUTDOWN_TIMEOUT_SEC).
+	var wg sync.WaitGroup
+
+	// Shutdown context: cancelled on SIGINT/SIGTERM; shared by the
+	// acquisition/cost schedulers, the jobs worker and the HTTP server for
+	// orderly shutdown.
+	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		jw.Run(shutdownCtx)
+	}()
+
+	if acqWriter != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			acquisition.NewScheduler(acqSvc, envSeconds("CCO_ACQ_INTERVAL_SECONDS", 60*time.Second)).Run(shutdownCtx)
+		}()
+
+		// Cost scheduler (T5): separate ticker, runs per-subscription.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(envSeconds("CCO_ACQ_COST_INTERVAL_SECONDS", 6*time.Hour))
+			defer ticker.Stop()
+			slog.Info("cost scheduler started", "interval", envSeconds("CCO_ACQ_COST_INTERVAL_SECONDS", 6*time.Hour))
+			for {
+				select {
+				case <-shutdownCtx.Done():
+					slog.Info("cost scheduler stopped")
+					return
+				case <-ticker.C:
+					_, err := acqSvc.RunCostCycle(shutdownCtx, nil)
+					if err != nil {
+						if err == acquisition.ErrStorageUnavailable {
+							slog.Warn("cost cycle skipped: cco_data storage not configured")
+							continue
+						}
+						slog.Warn("cost cycle failed", "error", err.Error())
+					}
+				}
+			}
+		}()
+	}
+
+	// ── Adapters ─────────────────────────────────────────────────────────
+	oidcCfg := adapters.OIDCConfig{
+		IssuerURL:    os.Getenv("CCO_OIDC_ISSUER_URL"),
+		ClientID:     os.Getenv("CCO_OIDC_CLIENT_ID"),
+		ClientSecret: os.Getenv("CCO_OIDC_CLIENT_SECRET"),
+		RedirectURL:  os.Getenv("CCO_OIDC_REDIRECT_URL"),
+		TokenManager: tokenMgr,
+		Repo:         repo,
+		CookieDomain: os.Getenv("CCO_COOKIE_DOMAIN"),
+		CookieSecure: os.Getenv("CCO_COOKIE_SECURE") == "true",
+	}
+	var oidcAdapter *adapters.OIDCAdapter
+	if oidcCfg.IssuerURL != "" && oidcCfg.ClientID != "" {
+		var err error
+		oidcAdapter, err = adapters.NewOIDCAdapter(ctx, oidcCfg)
+		if err != nil {
+			log.Printf("oidc adapter disabled: %v", err)
+		}
+	}
+
+	// M2M clients are loaded from CCO_M2M_CLIENTS:
+	//   client_id:argon2id_hash:scope1,scope2|client_id2:hash2:scope3
+	// Empty in production means the /auth/m2m/token endpoint fails closed
+	// (no client can authenticate).
+	spClients, spScopes := parseM2MClients(os.Getenv("CCO_M2M_CLIENTS"))
+	if os.Getenv("CCO_ENV") == "prod" && len(spClients) == 0 {
+		log.Fatalf("CCO_M2M_CLIENTS is required when CCO_ENV=prod")
+	}
+	// Production hardening: require secure cookies in prod.
+	if os.Getenv("CCO_ENV") == "prod" && os.Getenv("CCO_COOKIE_SECURE") != "true" {
+		log.Fatalf("CCO_COOKIE_SECURE=true is required when CCO_ENV=prod")
+	}
+
+	spCfg := adapters.SPConfig{
+		TokenManager:  tokenMgr,
+		Repo:          repo,
+		Clients:       spClients,
+		AllowedScopes: spScopes,
+	}
+	spAdapter := adapters.NewServicePrincipalAdapter(spCfg)
+
+	// ── Auth middleware ──────────────────────────────────────────────────
+	authMiddleware := middleware.NewAuthMiddleware(tokenMgr, repo)
+	authMiddleware.AllowAnonymous("/healthz", "/ready")
+
+	// ── Router ───────────────────────────────────────────────────────────
+	mux := http.NewServeMux()
+
+	// Public
+	mux.Handle("GET /", iam.RootHandler{})
+	mux.Handle("GET /healthz", iam.HealthHandler{})
+	mux.Handle("GET /readyz", iam.ReadyzHandler{
+		DB:        db,
+		MigrateOK: func() bool { return database.SchemaMigrationOK(db) },
+	})
+
+	// Auth (password dev, OIDC, M2M)
+	mux.Handle("POST /auth/register", iam.NewRegisterHandler(userRepo, tokenMgr))
+	mux.Handle("POST /auth/login", iam.NewLoginHandler(
+		adapters.NewPasswordAdapter(repo, tokenMgr),
+		tokenMgr,
+		lockout,
+	))
+	if oidcAdapter != nil {
+		mux.Handle("GET /auth/oidc/login", iam.NewOIDCLoginHandler(oidcAdapter, oidcCfg.CookieDomain, oidcCfg.CookieSecure))
+		oidcCallback := iam.NewOIDCCallbackHandler(oidcAdapter, tokenMgr, oidcCfg.CookieDomain, oidcCfg.CookieSecure, os.Getenv("CCO_OIDC_FRONTEND_URL"))
+		if mode == "azure" {
+			oidcCallback.SetLoginHook(func(ctx context.Context, ic iam.IdentityContext) {
+				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				credRef := os.Getenv("CCO_AZURE_CREDENTIAL_REFERENCE")
+				if credRef == "" {
+					credRef = "env:CCO_AZURE_CLIENT_SECRET"
+				}
+				if err := cloudSvc.SyncOnLogin(ctx, ic.OrgID, ic.UserID, projectRepo, cloud.LoginSyncConfig{
+					TenantID:            os.Getenv("CCO_AZURE_TENANT_ID"),
+					SubscriptionID:      os.Getenv("CCO_AZURE_SUBSCRIPTION_ID"),
+					ClientID:            os.Getenv("CCO_AZURE_CLIENT_ID"),
+					CredentialReference: credRef,
+				}); err != nil {
+					slog.Warn("cloud sync on login failed", "error", err)
+				}
+			})
+		}
+		mux.Handle("GET /auth/oidc/callback", oidcCallback)
+		mux.Handle("GET /auth/oidc/session", iam.NewOIDCSessionHandler(tokenMgr))
+	}
+	mux.Handle("POST /auth/m2m/token", iam.NewM2MTokenHandler(spAdapter, tokenMgr))
+	mux.Handle("POST /auth/token/refresh", iam.NewTokenRefreshHandler(tokenMgr, repo))
+
+	// Protected example: list users (requires platform_admin)
+	mux.Handle("GET /api/v1/users",
+		authMiddleware.Handler(
+			middleware.RequireRole("platform_admin")(
+				http.HandlerFunc(listUsers(iam.NewUserRepository(db))),
+			),
+		),
+	)
+
+	// Protected example: check permission (requires any authenticated identity)
+	mux.Handle("POST /api/v1/can",
+		authMiddleware.Handler(
+			middleware.RequirePermission(permEngine, "resources", "read")(
+				http.HandlerFunc(canHandler(permEngine)),
+			),
+		),
+	)
+
+	// Cloud routes (Module 2)
+	cloud.RegisterRoutes(mux, cloudSvc, authMiddleware, permEngine)
+
+	// Acquisition routes (Module 3)
+	acquisition.RegisterRoutes(mux, acqSvc, authMiddleware, permEngine)
+
+	// Data routes (Module 4): read-only queries over cco_data. nil service =
+	// CCO_DATA_DSN not configured → endpoints answer 503.
+	data.RegisterRoutes(mux, dataSvc, authMiddleware, permEngine)
+
+	// Analytics routes (Module 5): analytical evidence endpoints. nil service =
+	// CCO_DATA_DSN not configured → endpoints answer 503.
+	analytics.RegisterRoutes(mux, analyticsSvc, authMiddleware, permEngine)
+
+	// GET /api/v1/ml/models lists registered model versions (ML management).
+	// Requires analytics:read.
+	mux.Handle("GET /api/v1/ml/models",
+		authMiddleware.Handler(middleware.RequirePermission(permEngine, "analytics", "read")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if analyticsRepo == nil {
+				writeError(w, http.StatusServiceUnavailable, "ML_UNAVAILABLE", "analytics repository not configured")
+				return
+			}
+			models, err := analyticsRepo.ListModels(r.Context())
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "MODEL_LIST_FAILED", err.Error())
+				return
+			}
+			out := make([]map[string]any, 0, len(models))
+			for _, m := range models {
+				out = append(out, map[string]any{
+					"model_version_id": m.ModelVersionID,
+					"training_run_id":  m.TrainingRunID,
+					"model_name":       m.ModelName,
+					"version":          m.Version,
+					"framework":        ptrStr(m.Framework),
+					"stage":            m.Stage,
+					"params":           modelJSON(m.Params),
+					"metrics_summary":  modelJSON(m.MetricsSummary),
+					"promoted_at":      ptrTime(m.PromotedAt),
+					"created_at":       m.CreatedAt.UTC(),
+					"algorithm":        ptrStr(m.Algorithm),
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": out, "count": len(out)})
+		}))))
+
+	// Recommendation routes (Module 7): nil service when CCO_DATA_DSN is not
+	// configured → endpoints return 503.
+	recommendation.RegisterRoutes(
+		mux,
+		recommendationSvc,
+		authMiddleware,
+		permEngine,
+		recommendationadapters.NewAuditTraceReader(auditService, auditService),
+	)
+	var reportQueue jobs.Service
+	if db.Dialector.Name() == "postgres" {
+		reportQueue = jsvc
+	}
+	reporting.RegisterRoutes(mux, reportService, authMiddleware, permEngine, reportQueue)
+	audit.RegisterRoutes(mux, auditService, authMiddleware, permEngine)
+
+	// Jobs (durable queue)
+	jobs.RegisterRoutes(mux, jsvc, authMiddleware, permEngine)
+
+	registerJobRoutes(mux, authMiddleware, permEngine, jsvc)
+
+	// ── Security middleware ────────────────────────────────────────────────
+	// CORS wraps all routes; rate limiting and lockout share the Valkey client
+	// (in-memory fallbacks when CCO_VALKEY_ADDR is unset).
+	var allowedOrigins []string
+	if v := os.Getenv("CCO_ALLOWED_ORIGINS"); v != "" {
+		for _, o := range strings.Split(v, ",") {
+			if o = strings.TrimSpace(o); o != "" {
+				allowedOrigins = append(allowedOrigins, o)
+			}
+		}
+	}
+	// Production hardening: refuse to start with an open CORS policy or without
+	// fail-closed security, and never default to "*".
+	hasStar := false
+	for _, o := range allowedOrigins {
+		if o == "*" {
+			hasStar = true
+		}
+	}
+	if os.Getenv("CCO_ENV") == "prod" {
+		if len(allowedOrigins) == 0 || hasStar {
+			log.Fatalf("CCO_ALLOWED_ORIGINS must be set to an explicit allowlist (no '*') when CCO_ENV=prod")
+		}
+	}
+	handler := middleware.CORS(allowedOrigins, mux)
+	handler = middleware.SecurityHeaders(os.Getenv("CCO_CSP"), handler)
+	handler = middleware.RateLimitMiddleware(60, time.Minute, vc, handler)
+	// CSRF protection: strict in prod, permissive otherwise (no cookie yet ->
+	// not blocked). Clients must send X-CSRF-Token matching cco_csrf cookie
+	// on state-changing requests once the cookie is issued.
+	csrfStrict := os.Getenv("CCO_ENV") == "prod" || os.Getenv("CCO_CSRF_STRICT") == "true"
+	handler = middleware.CSRFMiddleware(csrfStrict, handler)
+	handler = audit.TraceMiddleware(handler, auditService)
+
+	// ── Server ───────────────────────────────────────────────────────────
+	addr := os.Getenv("CCO_HTTP_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	srv := &http.Server{
+		Addr:         addr,
+		Handler:      handler,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	go func() {
+		<-shutdownCtx.Done()
+		slog.Info("shutdown signal received, stopping server")
+		shutdownTimeout := envSeconds("CCO_SHUTDOWN_TIMEOUT_SEC", 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+
+		// Wait for background workers/schedulers to finish, bounded by the
+		// same shutdown timeout so a stuck worker cannot block shutdown forever.
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+			slog.Info("background workers stopped")
+		case <-ctx.Done():
+			slog.Warn("shutdown timeout waiting for background workers")
+		}
+	}()
+
+	log.Printf("cco-app listening on %s (driver=%s)", addr, driver)
+	if err := serve(srv); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("server: %v", err)
+	}
+}
+
+// parseM2MClients parses CCO_M2M_CLIENTS into client maps.
+// Format: client_id:argon2id_hash:scope1,scope2|client_id2:hash2:scope3
+// Hashes must be Argon2id (base64(salt).base64(hash)) per the repo standard.
+func parseM2MClients(value string) (map[string]string, map[string][]string) {
+	clients := make(map[string]string)
+	scopes := make(map[string][]string)
+	if value == "" {
+		return clients, scopes
+	}
+	for _, entry := range strings.Split(value, "|") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, ":", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		clientID := strings.TrimSpace(parts[0])
+		secretHash := strings.TrimSpace(parts[1])
+		var clientScopes []string
+		if len(parts) == 3 {
+			for _, s := range strings.Split(parts[2], ",") {
+				s = strings.TrimSpace(s)
+				if s != "" {
+					clientScopes = append(clientScopes, s)
+				}
+			}
+		}
+		if clientID != "" && secretHash != "" {
+			clients[clientID] = secretHash
+			scopes[clientID] = clientScopes
+		}
+	}
+	return clients, scopes
+}
+
+func listUsers(repo iam.UserRepository) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ic, ok := iam.IdentityContextFromContext(r.Context())
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"code":    iam.CodeUnauthorized,
+				"message": "no identity context",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"message":     fmt.Sprintf("authenticated as %s (org_role=%s)", ic.Email, ic.OrgRole),
+			"user_id":     ic.UserID,
+			"org_id":      ic.OrgID,
+			"org_role":    ic.OrgRole,
+			"permissions": ic.Permissions,
+		})
+	}
+}
+
+func canHandler(engine *iam.PermissionEngine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ic, ok := iam.IdentityContextFromContext(r.Context())
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"code":    iam.CodeUnauthorized,
+				"message": "no identity context",
+			})
+			return
+		}
+		allowed, err := engine.Can(r.Context(), ic, "resources", "read")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"code":    "INTERNAL_ERROR",
+				"message": "permission check failed",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"allowed":  allowed,
+			"user_id":  ic.UserID,
+			"resource": "resources",
+			"action":   "read",
+		})
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]string{"code": code, "message": message})
+}
+
+// envDays parses a positive integer of days from the environment falling
+// back to def on missing or invalid values.
+func envDays(name string, def time.Duration) time.Duration {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * 24 * time.Hour
+		}
+	}
+	return def
+}
+
+// envInt lee un entero positivo de la variable de entorno, con def de
+// respaldo para valores faltantes o inválidos.
+func envInt(name string, def int) int {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// envSeconds parses a positive integer of seconds from the environment
+// falling back to def on missing or invalid values.
+func envSeconds(name string, def time.Duration) time.Duration {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return def
+}
+
+func ptrTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func modelJSON(s *string) json.RawMessage {
+	if s == nil || *s == "null" {
+		return json.RawMessage(`{}`)
+	}
+	return json.RawMessage(*s)
+}
+
+func ptrStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func registerWorkers(jw jobs.Worker, acqSvc *acquisition.Service, reportService *reporting.Service, analyticsSvc *analytics.Service, recommendationSvc *recommendation.Service, mlClient ai.MLPort) {
 	// Handler del worker para jobs de adquisición (tipo "acquisition:run").
 	// Ejecuta RunCycle para la organización (y recurso opcional) del payload.
 	jw.RegisterHandler("acquisition:run", func(ctx context.Context, payload []byte) error {
@@ -658,229 +1113,34 @@ func main() {
 		})
 		return err
 	})
+}
 
-	// wg tracks background workers/schedulers so shutdown can wait for them
-	// to finish (bounded by CCO_SHUTDOWN_TIMEOUT_SEC).
-	var wg sync.WaitGroup
-
-	// Shutdown context: cancelled on SIGINT/SIGTERM; shared by the
-	// acquisition/cost schedulers, the jobs worker and the HTTP server for
-	// orderly shutdown.
-	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		jw.Run(shutdownCtx)
-	}()
-
-	if acqWriter != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			acquisition.NewScheduler(acqSvc, envSeconds("CCO_ACQ_INTERVAL_SECONDS", 60*time.Second)).Run(shutdownCtx)
-		}()
-
-		// Cost scheduler (T5): separate ticker, runs per-subscription.
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ticker := time.NewTicker(envSeconds("CCO_ACQ_COST_INTERVAL_SECONDS", 6*time.Hour))
-			defer ticker.Stop()
-			slog.Info("cost scheduler started", "interval", envSeconds("CCO_ACQ_COST_INTERVAL_SECONDS", 6*time.Hour))
-			for {
-				select {
-				case <-shutdownCtx.Done():
-					slog.Info("cost scheduler stopped")
-					return
-				case <-ticker.C:
-					_, err := acqSvc.RunCostCycle(shutdownCtx, nil)
-					if err != nil {
-						if err == acquisition.ErrStorageUnavailable {
-							slog.Warn("cost cycle skipped: cco_data storage not configured")
-							continue
-						}
-						slog.Warn("cost cycle failed", "error", err.Error())
-					}
-				}
-			}
-		}()
+func decodeJobRequest(w http.ResponseWriter, r *http.Request, input any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(input); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+		return false
 	}
+	return true
+}
 
-	// ── Adapters ─────────────────────────────────────────────────────────
-	oidcCfg := adapters.OIDCConfig{
-		IssuerURL:    os.Getenv("CCO_OIDC_ISSUER_URL"),
-		ClientID:     os.Getenv("CCO_OIDC_CLIENT_ID"),
-		ClientSecret: os.Getenv("CCO_OIDC_CLIENT_SECRET"),
-		RedirectURL:  os.Getenv("CCO_OIDC_REDIRECT_URL"),
-		TokenManager: tokenMgr,
-		Repo:         repo,
-		CookieDomain: os.Getenv("CCO_COOKIE_DOMAIN"),
-		CookieSecure: os.Getenv("CCO_COOKIE_SECURE") == "true",
-	}
-	var oidcAdapter *adapters.OIDCAdapter
-	if oidcCfg.IssuerURL != "" && oidcCfg.ClientID != "" {
-		var err error
-		oidcAdapter, err = adapters.NewOIDCAdapter(ctx, oidcCfg)
+func registerJobRoutes(mux *http.ServeMux, authMiddleware *middleware.AuthMiddleware, permEngine *iam.PermissionEngine, jsvc jobs.Service) {
+	enqueue := func(w http.ResponseWriter, r *http.Request, org uuid.UUID, kind string, payload map[string]any) {
+		body, err := json.Marshal(payload)
 		if err != nil {
-			log.Printf("oidc adapter disabled: %v", err)
+			writeError(w, http.StatusInternalServerError, "ENQUEUE_FAILED", err.Error())
+			return
 		}
-	}
-
-	// M2M clients are loaded from CCO_M2M_CLIENTS:
-	//   client_id:argon2id_hash:scope1,scope2|client_id2:hash2:scope3
-	// Empty in production means the /auth/m2m/token endpoint fails closed
-	// (no client can authenticate).
-	spClients, spScopes := parseM2MClients(os.Getenv("CCO_M2M_CLIENTS"))
-	if os.Getenv("CCO_ENV") == "prod" && len(spClients) == 0 {
-		log.Fatalf("CCO_M2M_CLIENTS is required when CCO_ENV=prod")
-	}
-	// Production hardening: require secure cookies in prod.
-	if os.Getenv("CCO_ENV") == "prod" && os.Getenv("CCO_COOKIE_SECURE") != "true" {
-		log.Fatalf("CCO_COOKIE_SECURE=true is required when CCO_ENV=prod")
-	}
-
-	spCfg := adapters.SPConfig{
-		TokenManager:  tokenMgr,
-		Repo:          repo,
-		Clients:       spClients,
-		AllowedScopes: spScopes,
-	}
-	spAdapter := adapters.NewServicePrincipalAdapter(spCfg)
-
-	// ── Auth middleware ──────────────────────────────────────────────────
-	authMiddleware := middleware.NewAuthMiddleware(tokenMgr, repo)
-	authMiddleware.AllowAnonymous("/healthz", "/ready")
-
-	// ── Router ───────────────────────────────────────────────────────────
-	mux := http.NewServeMux()
-
-	// Public
-	mux.Handle("GET /", iam.RootHandler{})
-	mux.Handle("GET /healthz", iam.HealthHandler{})
-	mux.Handle("GET /readyz", iam.ReadyzHandler{
-		DB:        db,
-		MigrateOK: func() bool { return database.SchemaMigrationOK(db) },
-	})
-
-	// Auth (password dev, OIDC, M2M)
-	mux.Handle("POST /auth/register", iam.NewRegisterHandler(userRepo, tokenMgr))
-	mux.Handle("POST /auth/login", iam.NewLoginHandler(
-		adapters.NewPasswordAdapter(repo, tokenMgr),
-		tokenMgr,
-		lockout,
-	))
-	if oidcAdapter != nil {
-		mux.Handle("GET /auth/oidc/login", iam.NewOIDCLoginHandler(oidcAdapter, oidcCfg.CookieDomain, oidcCfg.CookieSecure))
-		oidcCallback := iam.NewOIDCCallbackHandler(oidcAdapter, tokenMgr, oidcCfg.CookieDomain, oidcCfg.CookieSecure, os.Getenv("CCO_OIDC_FRONTEND_URL"))
-		if mode == "azure" {
-			oidcCallback.SetLoginHook(func(ctx context.Context, ic iam.IdentityContext) {
-				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				defer cancel()
-				credRef := os.Getenv("CCO_AZURE_CREDENTIAL_REFERENCE")
-				if credRef == "" {
-					credRef = "env:CCO_AZURE_CLIENT_SECRET"
-				}
-				if err := cloudSvc.SyncOnLogin(ctx, ic.OrgID, ic.UserID, projectRepo, cloud.LoginSyncConfig{
-					TenantID:            os.Getenv("CCO_AZURE_TENANT_ID"),
-					SubscriptionID:      os.Getenv("CCO_AZURE_SUBSCRIPTION_ID"),
-					ClientID:            os.Getenv("CCO_AZURE_CLIENT_ID"),
-					CredentialReference: credRef,
-				}); err != nil {
-					slog.Warn("cloud sync on login failed", "error", err)
-				}
-			})
+		job, err := jsvc.Enqueue(r.Context(), jobs.EnqueueInput{
+			Type: kind, Payload: body, OrganizationID: &org, MaxAttempts: 5,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "ENQUEUE_FAILED", err.Error())
+			return
 		}
-		mux.Handle("GET /auth/oidc/callback", oidcCallback)
-		mux.Handle("GET /auth/oidc/session", iam.NewOIDCSessionHandler(tokenMgr))
+		writeJSON(w, http.StatusAccepted, job.ToDTO())
 	}
-	mux.Handle("POST /auth/m2m/token", iam.NewM2MTokenHandler(spAdapter, tokenMgr))
-	mux.Handle("POST /auth/token/refresh", iam.NewTokenRefreshHandler(tokenMgr, repo))
-
-	// Protected example: list users (requires platform_admin)
-	mux.Handle("GET /api/v1/users",
-		authMiddleware.Handler(
-			middleware.RequireRole("platform_admin")(
-				http.HandlerFunc(listUsers(iam.NewUserRepository(db))),
-			),
-		),
-	)
-
-	// Protected example: check permission (requires any authenticated identity)
-	mux.Handle("POST /api/v1/can",
-		authMiddleware.Handler(
-			middleware.RequirePermission(permEngine, "resources", "read")(
-				http.HandlerFunc(canHandler(permEngine)),
-			),
-		),
-	)
-
-	// Cloud routes (Module 2)
-	cloud.RegisterRoutes(mux, cloudSvc, authMiddleware, permEngine)
-
-	// Acquisition routes (Module 3)
-	acquisition.RegisterRoutes(mux, acqSvc, authMiddleware, permEngine)
-
-	// Data routes (Module 4): read-only queries over cco_data. nil service =
-	// CCO_DATA_DSN not configured → endpoints answer 503.
-	data.RegisterRoutes(mux, dataSvc, authMiddleware, permEngine)
-
-	// Analytics routes (Module 5): analytical evidence endpoints. nil service =
-	// CCO_DATA_DSN not configured → endpoints answer 503.
-	analytics.RegisterRoutes(mux, analyticsSvc, authMiddleware, permEngine)
-
-	// GET /api/v1/ml/models lists registered model versions (ML management).
-	// Requires analytics:read.
-	mux.Handle("GET /api/v1/ml/models",
-		authMiddleware.Handler(middleware.RequirePermission(permEngine, "analytics", "read")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if analyticsRepo == nil {
-				writeError(w, http.StatusServiceUnavailable, "ML_UNAVAILABLE", "analytics repository not configured")
-				return
-			}
-			models, err := analyticsRepo.ListModels(r.Context())
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "MODEL_LIST_FAILED", err.Error())
-				return
-			}
-			out := make([]map[string]any, 0, len(models))
-			for _, m := range models {
-				out = append(out, map[string]any{
-					"model_version_id": m.ModelVersionID,
-					"training_run_id":  m.TrainingRunID,
-					"model_name":       m.ModelName,
-					"version":          m.Version,
-					"framework":        ptrStr(m.Framework),
-					"stage":            m.Stage,
-					"params":           modelJSON(m.Params),
-					"metrics_summary":  modelJSON(m.MetricsSummary),
-					"promoted_at":      ptrTime(m.PromotedAt),
-					"created_at":       m.CreatedAt.UTC(),
-					"algorithm":        ptrStr(m.Algorithm),
-				})
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"items": out, "count": len(out)})
-		}))))
-
-	// Recommendation routes (Module 7): nil service when CCO_DATA_DSN is not
-	// configured → endpoints return 503.
-	recommendation.RegisterRoutes(
-		mux,
-		recommendationSvc,
-		authMiddleware,
-		permEngine,
-		recommendationadapters.NewAuditTraceReader(auditService, auditService),
-	)
-	var reportQueue jobs.Service
-	if db.Dialector.Name() == "postgres" {
-		reportQueue = jsvc
-	}
-	reporting.RegisterRoutes(mux, reportService, authMiddleware, permEngine, reportQueue)
-	audit.RegisterRoutes(mux, auditService, authMiddleware, permEngine)
-
-	// Jobs (durable queue)
-	jobs.RegisterRoutes(mux, jsvc, authMiddleware, permEngine)
-
 	// Endpoint asíncrono de adquisición: encola un job y devuelve 202 con
 	// job_id. El worker ejecuta el ciclo sin bloquear la respuesta HTTP.
 	mux.Handle("POST /api/v1/jobs/acquisition",
@@ -890,15 +1150,10 @@ func main() {
 				writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "no org context")
 				return
 			}
-			const maxBody = 1 << 20 // 1 MB
-			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 			var req struct {
 				ResourceUID string `json:"resource_uid"`
 			}
-			dec := json.NewDecoder(r.Body)
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+			if !decodeJobRequest(w, r, &req) {
 				return
 			}
 			var resourceUID *uuid.UUID
@@ -914,22 +1169,7 @@ func main() {
 			if resourceUID != nil {
 				payload["resource_uid"] = resourceUID.String()
 			}
-			b, err := json.Marshal(payload)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "ENQUEUE_FAILED", err.Error())
-				return
-			}
-			job, err := jsvc.Enqueue(r.Context(), jobs.EnqueueInput{
-				Type:           "acquisition:run",
-				Payload:        b,
-				OrganizationID: &ic.OrgID,
-				MaxAttempts:    5,
-			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "ENQUEUE_FAILED", err.Error())
-				return
-			}
-			writeJSON(w, http.StatusAccepted, job.ToDTO())
+			enqueue(w, r, ic.OrgID, "acquisition:run", payload)
 		}))))
 
 	// POST /api/v1/jobs/analytics encola una operación analítica pesada
@@ -937,8 +1177,6 @@ func main() {
 	// forecast) para ejecución asíncrona por el worker de jobs.
 	mux.Handle("POST /api/v1/jobs/analytics",
 		authMiddleware.Handler(middleware.RequirePermission(permEngine, "analytics", "compute")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			const maxBody = 1 << 20 // 1 MB
-			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 			var req struct {
 				Operation    string `json:"operation"`
 				ResourceUID  string `json:"resource_uid"`
@@ -948,10 +1186,7 @@ func main() {
 				PeriodType   string `json:"period_type,omitempty"`
 				HorizonSteps int    `json:"horizon_steps,omitempty"`
 			}
-			dec := json.NewDecoder(r.Body)
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+			if !decodeJobRequest(w, r, &req) {
 				return
 			}
 			if req.Operation == "" || req.ResourceUID == "" || req.From == "" || req.To == "" {
@@ -978,7 +1213,7 @@ func main() {
 				writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "no identity context")
 				return
 			}
-			payload, _ := json.Marshal(map[string]any{
+			enqueue(w, r, ic.OrgID, "analytics:compute", map[string]any{
 				"operation":     req.Operation,
 				"resource_uid":  req.ResourceUID,
 				"from":          from.UTC().Format(time.RFC3339),
@@ -987,25 +1222,12 @@ func main() {
 				"period_type":   req.PeriodType,
 				"horizon_steps": req.HorizonSteps,
 			})
-			job, err := jsvc.Enqueue(r.Context(), jobs.EnqueueInput{
-				Type:           "analytics:compute",
-				Payload:        payload,
-				OrganizationID: &ic.OrgID,
-				MaxAttempts:    5,
-			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "ENQUEUE_FAILED", err.Error())
-				return
-			}
-			writeJSON(w, http.StatusAccepted, job.ToDTO())
 		}))))
 
 	// POST /api/v1/jobs/recommendation encola una generación de recomendación
 	// pesada para ejecución asíncrona por el worker de jobs.
 	mux.Handle("POST /api/v1/jobs/recommendation",
 		authMiddleware.Handler(middleware.RequirePermission(permEngine, "recommendations", "write")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			const maxBody = 1 << 20 // 1 MB
-			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 			var req struct {
 				ResourceUID  string `json:"resource_uid"`
 				PolicyUID    string `json:"policy_uid"`
@@ -1015,10 +1237,7 @@ func main() {
 				Currency     string `json:"currency"`
 				ForceRefresh bool   `json:"force_refresh"`
 			}
-			dec := json.NewDecoder(r.Body)
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid request body")
+			if !decodeJobRequest(w, r, &req) {
 				return
 			}
 			resourceID, err := uuid.Parse(req.ResourceUID)
@@ -1057,246 +1276,12 @@ func main() {
 				writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "no identity context")
 				return
 			}
-			payload, _ := json.Marshal(map[string]any{
+			enqueue(w, r, ic.OrgID, "recommendation:generate", map[string]any{
 				"resource_uid": req.ResourceUID, "policy_uid": req.PolicyUID,
 				"from": from.UTC().Format(time.RFC3339), "to": to.UTC().Format(time.RFC3339),
 				"horizon_days": req.HorizonDays, "currency": req.Currency,
 				"force_refresh": req.ForceRefresh,
 				"created_by":    ic.UserID.String(),
 			})
-			job, err := jsvc.Enqueue(r.Context(), jobs.EnqueueInput{
-				Type:           "recommendation:generate",
-				Payload:        payload,
-				OrganizationID: &ic.OrgID,
-				MaxAttempts:    5,
-			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "ENQUEUE_FAILED", err.Error())
-				return
-			}
-			writeJSON(w, http.StatusAccepted, job.ToDTO())
 		}))))
-
-	// ── Security middleware ────────────────────────────────────────────────
-	// CORS wraps all routes; rate limiting and lockout share the Valkey client
-	// (in-memory fallbacks when CCO_VALKEY_ADDR is unset).
-	var allowedOrigins []string
-	if v := os.Getenv("CCO_ALLOWED_ORIGINS"); v != "" {
-		for _, o := range strings.Split(v, ",") {
-			if o = strings.TrimSpace(o); o != "" {
-				allowedOrigins = append(allowedOrigins, o)
-			}
-		}
-	}
-	// Production hardening: refuse to start with an open CORS policy or without
-	// fail-closed security, and never default to "*".
-	hasStar := false
-	for _, o := range allowedOrigins {
-		if o == "*" {
-			hasStar = true
-		}
-	}
-	if os.Getenv("CCO_ENV") == "prod" {
-		if len(allowedOrigins) == 0 || hasStar {
-			log.Fatalf("CCO_ALLOWED_ORIGINS must be set to an explicit allowlist (no '*') when CCO_ENV=prod")
-		}
-	}
-	handler := middleware.CORS(allowedOrigins, mux)
-	handler = middleware.SecurityHeaders(os.Getenv("CCO_CSP"), handler)
-	handler = middleware.RateLimitMiddleware(60, time.Minute, vc, handler)
-	// CSRF protection: strict in prod, permissive otherwise (no cookie yet ->
-	// not blocked). Clients must send X-CSRF-Token matching cco_csrf cookie
-	// on state-changing requests once the cookie is issued.
-	csrfStrict := os.Getenv("CCO_ENV") == "prod" || os.Getenv("CCO_CSRF_STRICT") == "true"
-	handler = middleware.CSRFMiddleware(csrfStrict, handler)
-	handler = audit.TraceMiddleware(handler, auditService)
-
-	// ── Server ───────────────────────────────────────────────────────────
-	addr := os.Getenv("CCO_HTTP_ADDR")
-	if addr == "" {
-		addr = ":8080"
-	}
-	srv := &http.Server{
-		Addr:         addr,
-		Handler:      handler,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
-
-	go func() {
-		<-shutdownCtx.Done()
-		slog.Info("shutdown signal received, stopping server")
-		shutdownTimeout := envSeconds("CCO_SHUTDOWN_TIMEOUT_SEC", 30*time.Second)
-		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-
-		// Wait for background workers/schedulers to finish, bounded by the
-		// same shutdown timeout so a stuck worker cannot block shutdown forever.
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			slog.Info("background workers stopped")
-		case <-ctx.Done():
-			slog.Warn("shutdown timeout waiting for background workers")
-		}
-	}()
-
-	log.Printf("cco-app listening on %s (driver=%s)", addr, driver)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("server: %v", err)
-	}
-}
-
-// parseM2MClients parses CCO_M2M_CLIENTS into client maps.
-// Format: client_id:argon2id_hash:scope1,scope2|client_id2:hash2:scope3
-// Hashes must be Argon2id (base64(salt).base64(hash)) per the repo standard.
-func parseM2MClients(value string) (map[string]string, map[string][]string) {
-	clients := make(map[string]string)
-	scopes := make(map[string][]string)
-	if value == "" {
-		return clients, scopes
-	}
-	for _, entry := range strings.Split(value, "|") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		parts := strings.SplitN(entry, ":", 3)
-		if len(parts) < 2 {
-			continue
-		}
-		clientID := strings.TrimSpace(parts[0])
-		secretHash := strings.TrimSpace(parts[1])
-		var clientScopes []string
-		if len(parts) == 3 {
-			for _, s := range strings.Split(parts[2], ",") {
-				s = strings.TrimSpace(s)
-				if s != "" {
-					clientScopes = append(clientScopes, s)
-				}
-			}
-		}
-		if clientID != "" && secretHash != "" {
-			clients[clientID] = secretHash
-			scopes[clientID] = clientScopes
-		}
-	}
-	return clients, scopes
-}
-
-func listUsers(repo iam.UserRepository) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ic, ok := iam.IdentityContextFromContext(r.Context())
-		if !ok {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{
-				"code":    iam.CodeUnauthorized,
-				"message": "no identity context",
-			})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"message":     fmt.Sprintf("authenticated as %s (org_role=%s)", ic.Email, ic.OrgRole),
-			"user_id":     ic.UserID,
-			"org_id":      ic.OrgID,
-			"org_role":    ic.OrgRole,
-			"permissions": ic.Permissions,
-		})
-	}
-}
-
-func canHandler(engine *iam.PermissionEngine) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ic, ok := iam.IdentityContextFromContext(r.Context())
-		if !ok {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{
-				"code":    iam.CodeUnauthorized,
-				"message": "no identity context",
-			})
-			return
-		}
-		allowed, err := engine.Can(r.Context(), ic, "resources", "read")
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{
-				"code":    "INTERNAL_ERROR",
-				"message": "permission check failed",
-			})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"allowed":  allowed,
-			"user_id":  ic.UserID,
-			"resource": "resources",
-			"action":   "read",
-		})
-	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]string{"code": code, "message": message})
-}
-
-// envDays parses a positive integer of days from the environment falling
-// back to def on missing or invalid values.
-func envDays(name string, def time.Duration) time.Duration {
-	if v := os.Getenv(name); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return time.Duration(n) * 24 * time.Hour
-		}
-	}
-	return def
-}
-
-// envInt lee un entero positivo de la variable de entorno, con def de
-// respaldo para valores faltantes o inválidos.
-func envInt(name string, def int) int {
-	if v := os.Getenv(name); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
-	}
-	return def
-}
-
-// envSeconds parses a positive integer of seconds from the environment
-// falling back to def on missing or invalid values.
-func envSeconds(name string, def time.Duration) time.Duration {
-	if v := os.Getenv(name); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return time.Duration(n) * time.Second
-		}
-	}
-	return def
-}
-
-func ptrTime(t *time.Time) string {
-	if t == nil {
-		return ""
-	}
-	return t.UTC().Format(time.RFC3339)
-}
-
-func modelJSON(s *string) json.RawMessage {
-	if s == nil || *s == "null" {
-		return json.RawMessage(`{}`)
-	}
-	return json.RawMessage(*s)
-}
-
-func ptrStr(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
 }

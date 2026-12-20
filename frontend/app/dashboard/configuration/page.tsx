@@ -43,8 +43,8 @@ export default function ConfigurationPage() {
       if (res.source === 'backend' && res.data) {
         setResource(res.data)
       }
-    })
-    getDataQuality().then(setDataQualityResult)
+    }).catch(console.error)
+    getDataQuality().then(setDataQualityResult).catch(console.error)
     if (uid) {
       getConfigSnapshots(uid)
         .then((sRes) => {

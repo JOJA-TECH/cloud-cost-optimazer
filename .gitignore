@@ -7,6 +7,7 @@
 # Ejecutable compilado (nunca commitear binarios .exe)
 cco-app.exe
 cco-app
+!/backend/cmd/cco-app/
 
 # Base de datos SQLite persistente
 cco_app.db
@@ -32,6 +33,7 @@ frontend/Diagnóstico de _ Cloud Cost Optimizer.md
 *.csv
 *.sql.gz
 data/
+!/backend/internal/data/
 !tests/fixtures/*.csv
 
 # --- Generated artifacts ----------------------------------------------------
@@ -52,6 +54,14 @@ venv/
 .coverage
 htmlcov/
 uv.lock
+
+# --- SonarQube / coverage ---------------------------------------------------
+.scannerwork/
+/coverage.xml
+/backend/cover.out
+/go-coverage.xml
+frontend/coverage/
+frontend/*.tsbuildinfo
 
 # --- Editors / OS -----------------------------------------------------------
 .idea/

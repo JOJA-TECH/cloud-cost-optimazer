@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from zlib import crc32
 
 import joblib
 import numpy as np
@@ -232,10 +233,8 @@ class ResponseModel:
             # Add reproducible residual
             if target.name in self.residuals and self.residuals[target.name].size > 0:
                 residuals = self.residuals[target.name]
-                if seed is not None:
-                    rng = np.random.default_rng(seed + hash(target.name) % 10000)
-                else:
-                    rng = np.random.default_rng()
+                # Python's hash() changes between processes.
+                rng = np.random.default_rng([seed if seed is not None else 42, crc32(target.name.encode())])
                 sampled = rng.choice(residuals, size=len(preds), replace=True)
                 preds = preds + sampled
                 preds = np.clip(preds, target.lower, target.upper)

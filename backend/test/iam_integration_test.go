@@ -17,11 +17,16 @@ func openTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := database.Open(database.Config{
 		Driver: database.DriverSQLite,
-		DSN:    "file::memory:?cache=shared",
+		DSN:    "file:" + uuid.NewString() + "?mode=memory&cache=shared",
 	})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if err := database.Migrate(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

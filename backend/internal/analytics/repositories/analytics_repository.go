@@ -182,16 +182,16 @@ func (trainingDatasetRow) TableName() string { return "training_dataset" }
 
 type efficiencyScoreRow struct {
 	ScoreID           int64     `gorm:"column:score_id;primaryKey;autoIncrement"`
-	ResourceID        int64     `gorm:"column:resource_id;not null"`
-	PeriodType        string    `gorm:"column:period_type;not null;primaryKey"`
-	PeriodStartUTC    time.Time `gorm:"column:period_start_utc;not null;primaryKey"`
+	ResourceID        int64     `gorm:"column:resource_id;not null;uniqueIndex:ux_score_period"`
+	PeriodType        string    `gorm:"column:period_type;not null;uniqueIndex:ux_score_period"`
+	PeriodStartUTC    time.Time `gorm:"column:period_start_utc;not null;uniqueIndex:ux_score_period"`
 	CapacityE         float64   `gorm:"column:capacity_e;not null"`
 	CostE             float64   `gorm:"column:cost_e;not null"`
 	PerformanceE      float64   `gorm:"column:performance_e;not null"`
 	WeightCapacity    float64   `gorm:"column:weight_capacity;not null"`
 	WeightCost        float64   `gorm:"column:weight_cost;not null"`
 	WeightPerformance float64   `gorm:"column:weight_performance;not null"`
-	WeightsVersion    string    `gorm:"column:weights_version;not null;primaryKey"`
+	WeightsVersion    string    `gorm:"column:weights_version;not null;uniqueIndex:ux_score_period"`
 	DESScore          float64   `gorm:"column:des_score;not null"`
 	ComputedAt        time.Time `gorm:"column:computed_at;not null"`
 }

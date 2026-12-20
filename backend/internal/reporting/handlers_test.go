@@ -68,6 +68,48 @@ func TestQueuedReportPreservesValidatedScopeAndDispatches(t *testing.T) {
 	if err != nil || input.ResourceUID != resourceID || input.IncludeAudit || input.Parameters["label"] != "test" {
 		t.Fatalf("unexpected worker input: %+v %v", input, err)
 	}
+	status := getJobStatusHandler(service, reportPermissionStub{})
+	cancel := cancelJobHandler(service, reportPermissionStub{})
+	run := func(handler http.HandlerFunc, id string, actor *iam.IdentityContext, want int) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/", nil)
+		req.SetPathValue("uid", id)
+		if actor != nil {
+			req = req.WithContext(iam.WithIdentityContext(req.Context(), *actor))
+		}
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != want {
+			t.Errorf("expected %d, got %d: %s", want, rec.Code, rec.Body)
+		}
+		return rec.Body.String()
+	}
+	id := job.UID.String()
+	other := iam.NewIdentityContext(uuid.New(), "", "", "test")
+	for _, h := range []http.HandlerFunc{getReportHandler(service, nil), getReportArtifactHandler(service, nil)} {
+		run(h, id, nil, 401)
+		run(h, "invalid", &identity, 400)
+		run(h, uuid.NewString(), &identity, 404)
+		run(h, id, &other, 403)
+	}
+	for _, h := range []http.HandlerFunc{getReportHandler(nil, nil), getReportArtifactHandler(nil, nil), getJobStatusHandler(nil, nil), cancelJobHandler(nil, nil)} {
+		run(h, id, &identity, 503)
+	}
+	run(getReportArtifactHandler(service, nil), id, &identity, 404)
+	for _, h := range []http.HandlerFunc{status, cancel} {
+		run(h, id, nil, 401)
+		run(h, "invalid", &identity, 400)
+		run(h, uuid.NewString(), &identity, 404)
+		run(h, id, &other, 403)
+	}
+	run(status, id, &identity, 200)
+	run(cancel, id, &identity, 200)
+	var result struct {
+		Status ReportJobStatus `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(run(status, id, &identity, 200)), &result); err != nil || result.Status != ReportJobStatusCancelled {
+		t.Fatal(result, err)
+	}
 }
 
 func TestGenerateOptimizationHandlerReturnsReportAndArtifact(t *testing.T) {

@@ -1,10 +1,4 @@
-"""Minimal model specification and fit/predict helpers.
-
-This module exists to satisfy the import chain in forecasting.transforms
-(which is imported by forecasting.serving.model). It is a thin placeholder:
-the real training path lives in forecasting.training and does not depend on
-this module.
-"""
+"""Model specifications and artifacts for the walk-forward training CLI."""
 
 from __future__ import annotations
 
@@ -13,8 +7,12 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.base import BaseEstimator
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 
 @dataclass
@@ -23,36 +21,62 @@ class ModelSpec:
 
     family: str = "random_forest"
     params: dict[str, Any] = field(default_factory=dict)
+    configuration: str = ""
+
+    @property
+    def name(self) -> str:
+        return self.configuration or self.family
+
+
+def build_matrix(frame: pd.DataFrame, columns: list[str], target: str):
+    if target in columns:
+        raise ValueError("the target cannot be an input feature")
+    return frame.loc[:, columns].astype(float), frame[target].astype(float)
+
+
+def model_metadata(
+    spec: ModelSpec, columns: list[str], *, extra: dict[str, Any], **metrics
+):
+    return {
+        "model_name": spec.name,
+        "model_version": "1.0.0",
+        "model_kind": spec.family,
+        "hyperparameters": spec.params,
+        "feature_list": columns,
+        **metrics,
+        **extra,
+    }
 
 
 def fit_model(spec: ModelSpec, X: pd.DataFrame, y: pd.Series) -> BaseEstimator:
     """Fit a scikit-learn pipeline according to ``spec``."""
-    if spec.family == "linear":
-        model: Pipeline = Pipeline(
-            [
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler(with_mean=True, with_std=True)),
-                ("regressor", LinearRegression()),
-            ]
-        )
-    else:
-        model = Pipeline(
-            [
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler(with_mean=True, with_std=True)),
-                (
-                    "regressor",
-                    RandomForestRegressor(
-                        max_depth=spec.params.get("max_depth", 4),
-                        min_samples_leaf=spec.params.get("min_samples_leaf", 4),
-                        n_estimators=spec.params.get("n_estimators", 300),
-                        random_state=42,
-                    ),
-                ),
-            ]
-        )
+    model = build_estimator(spec)
     model.fit(X, y)
     return model
+
+
+def build_estimator(spec: ModelSpec) -> BaseEstimator:
+    """Build (but do not fit) a scikit-learn pipeline according to ``spec``."""
+    params = spec.params.copy()
+    seed = params.pop("random_state", 42)
+    if spec.family in ("linear", "linear_regression"):
+        regressor = LinearRegression(**spec.params)
+    elif spec.family == "ridge":
+        regressor = Ridge(**spec.params)
+    elif spec.family == "gradient_boosting":
+        regressor = GradientBoostingRegressor(random_state=seed, **params)
+    elif spec.family == "random_forest":
+        defaults = {"max_depth": 4, "min_samples_leaf": 4, "n_estimators": 300}
+        regressor = RandomForestRegressor(random_state=seed, **(defaults | params))
+    else:
+        raise ValueError(f"unknown model family: {spec.family}")
+    return Pipeline(
+        [
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            ("regressor", regressor),
+        ]
+    )
 
 
 def predict_model(model: BaseEstimator, X: pd.DataFrame) -> np.ndarray:
@@ -60,7 +84,27 @@ def predict_model(model: BaseEstimator, X: pd.DataFrame) -> np.ndarray:
     return np.asarray(model.predict(X)).reshape(-1)
 
 
-from sklearn.impute import SimpleImputer  # noqa: E402
-from sklearn.linear_model import LinearRegression  # noqa: E402
-from sklearn.ensemble import RandomForestRegressor  # noqa: E402
-from sklearn.preprocessing import StandardScaler  # noqa: E402
+def default_catalogue(seed: int = 42) -> list[ModelSpec]:
+    """Catálogo por defecto de modelos candidatos para entrenamiento."""
+    specs = [
+        ModelSpec(family="linear", params={}),
+        ModelSpec(
+            family="random_forest",
+            params={
+                "max_depth": 3,
+                "min_samples_leaf": 4,
+                "n_estimators": 100,
+                "random_state": seed,
+            },
+        ),
+        ModelSpec(
+            family="random_forest",
+            params={
+                "max_depth": 4,
+                "min_samples_leaf": 4,
+                "n_estimators": 300,
+                "random_state": seed,
+            },
+        ),
+    ]
+    return specs

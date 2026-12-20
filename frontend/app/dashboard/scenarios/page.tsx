@@ -59,14 +59,14 @@ export default function ScenariosPage() {
         setScenarios(res.data ?? [])
         setScenariosStatus(res.status)
         setScenariosSource(res.source)
-      })
+      }).catch(() => setScenariosStatus('error'))
       return
     }
     if (!resourceUid) {
       setRealResult({ data: null, source: null, status: 'empty', error: 'no_resource' })
       return
     }
-    getPersistedScenarios(resourceUid).then(setRealResult)
+    getPersistedScenarios(resourceUid).then(setRealResult).catch(console.error)
     apiJson<{ items: OptimizationPolicy[] }>('/api/v1/recommendations/policies?enabled_only=true')
       .then(({ items }) => setPolicies(items.filter(policy => policy.enabled)))
       .catch(error => setSimulateResult(error.message))

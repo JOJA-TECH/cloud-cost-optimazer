@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -11,6 +12,37 @@ import (
 	"github.com/google/uuid"
 	valkey "github.com/valkey-io/valkey-go"
 )
+
+func TestTrustedForwardingAndPreflight(t *testing.T) {
+	previous := trustedNetworks
+	defer func() { trustedNetworks = previous }()
+	_, block, err := net.ParseCIDR("192.0.2.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustedNetworks = []*net.IPNet{block}
+	req := httptest.NewRequest("OPTIONS", "/", nil)
+	req.Header.Set("X-Forwarded-For", "203.0.113.5, 192.0.2.2")
+	for _, peer := range []string{"bad", "203.0.113.12:80"} {
+		req.RemoteAddr = peer
+		if clientIP(req) != peer {
+			t.Fatal("accepted untrusted forwarding")
+		}
+	}
+	req.RemoteAddr = "192.0.2.1:80"
+	if clientIP(req) != "203.0.113.5" {
+		t.Fatal(clientIP(req))
+	}
+	req.Header.Set("Origin", "https://example.org")
+	for _, origins := range [][]string{nil, {"https://example.org/"}, {"https://other.org"}} {
+		w := httptest.NewRecorder()
+		CORS(origins, http.NotFoundHandler()).ServeHTTP(w, req)
+		got := w.Header().Get("Access-Control-Allow-Origin")
+		if w.Code != 204 || origins == nil && got != "*" || origins != nil && ((got != "") != (origins[0] == "https://example.org/")) {
+			t.Fatal(w.Code, got)
+		}
+	}
+}
 
 // newTestValkey starts an in-server miniredis and connects a valkey client to it.
 func newTestValkey(t *testing.T) valkey.Client {

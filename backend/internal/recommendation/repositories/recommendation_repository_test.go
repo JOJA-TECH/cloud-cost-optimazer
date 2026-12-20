@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/platform/database"
 	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/recommendation"
+	ra "github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/recommendation/adapters"
+	"github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/reporting"
+	reports "github.com/JOJA-TECH/cloud-cost-optimazer/backend/internal/reporting/adapters"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -126,6 +130,66 @@ func testDecision(resourceUID uuid.UUID, policy recommendation.OptimizationPolic
 			Factors: map[string]any{"peak_usage_risk": 0.5}, AssessedAt: createdAt,
 		},
 		SelectedCandidateIndex: &candidateIndex,
+	}
+}
+
+func TestPersistIndividualDecisionSteps(t *testing.T) {
+	_, repo, uid := openRecommendationDB(t)
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := createTestPolicy(t, repo)
+	byID, err := repo.GetPolicy(ctx, policy.UID)
+	check(err)
+	latest, err := repo.GetLatestEnabledPolicy(ctx, policy.Name)
+	check(err)
+	policies, err := repo.ListPolicies(ctx, policy.Name, true)
+	check(err)
+	if latest.UID != byID.UID || len(policies) != 1 || policies[0].UID != policy.UID {
+		t.Fatal(policies)
+	}
+	decision := testDecision(uid, policy, time.Now().UTC(), 1, nil)
+	scenario, err := repo.CreateScenario(ctx, decision.Scenario)
+	check(err)
+	candidate := decision.Candidates[0]
+	candidate.ScenarioID = scenario.ID
+	created, err := repo.CreateCandidate(ctx, candidate)
+	check(err)
+	sim := decision.Simulations[0]
+	sim.CandidateID = created.ID
+	result, err := repo.CreateSimulation(ctx, sim)
+	check(err)
+	if result.ID == 0 || created.ID == 0 || scenario.ID == 0 {
+		t.Fatal("missing persisted identifiers")
+	}
+	value := decision.Recommendation
+	value.ScenarioUID = scenario.UID
+	saved, err := repo.CreateRecommendation(ctx, value)
+	check(err)
+	check(repo.CreateEvidence(ctx, saved.UID, decision.Evidence))
+	_, err = repo.CreateRiskAssessment(ctx, saved.UID, decision.RiskAssessment)
+	check(err)
+	got, err := repo.GetRecommendation(ctx, saved.UID)
+	check(err)
+	if got.ScenarioUID != scenario.UID || got.ResourceUID != uid {
+		t.Fatal(got)
+	}
+	engine, err := recommendation.NewService(ra.NewPolicyEvaluator(), repo)
+	check(err)
+	reader := reports.NewRecommendationReportReader(engine)
+	view, err := reader.GetRecommendation(ctx, saved.UID)
+	check(err)
+	items, err := reader.ListRecommendations(ctx, reporting.RecommendationFilter{ResourceUID: &uid, Limit: 10})
+	check(err)
+	if len(items) != 1 || items[0].RecommendationUID != saved.UID || view.EstimatedSaving.MonthlyAmount != 200 {
+		t.Fatal(items, view)
+	}
+	if _, err := reader.GetRecommendation(ctx, uuid.New()); err == nil {
+		t.Error("missing recommendation returned as report")
 	}
 }
 
@@ -301,4 +365,95 @@ func TestRepositoryMapsMissingRecommendationAndResource(t *testing.T) {
 	if !errors.Is(err, recommendation.ErrResourceNotFound) {
 		t.Errorf("PersistDecision unknown resource error = %v, want ErrResourceNotFound", err)
 	}
+}
+
+func TestInvalidDecisionsLeaveNoPartialScenario(t *testing.T) {
+	db, repo, uid := openRecommendationDB(t)
+	policy := createTestPolicy(t, repo)
+	ctx := t.Context()
+	invalid := func(err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("invalid operation succeeded")
+		}
+	}
+	_, err := repo.GetLatestEnabledPolicy(ctx, "unknown")
+	invalid(err)
+	_, err = repo.CreatePolicy(ctx, policy)
+	invalid(err)
+	_, err = repo.CreatePolicy(ctx, recommendation.OptimizationPolicy{})
+	invalid(err)
+	for _, mutate := range []func(*recommendation.DecisionPersistence){
+		func(d *recommendation.DecisionPersistence) { d.Scenario.PolicyUID = uuid.New() },
+		func(d *recommendation.DecisionPersistence) {
+			d.Scenario.ObjectiveWeights = map[string]float64{"cost": math.NaN()}
+		},
+		func(d *recommendation.DecisionPersistence) {
+			d.Scenario.Constraints = map[string]any{"invalid": math.Inf(1)}
+		},
+		func(d *recommendation.DecisionPersistence) {
+			index := len(d.Candidates)
+			d.SelectedCandidateIndex = &index
+		},
+		func(d *recommendation.DecisionPersistence) {
+			missing := uuid.New()
+			d.Recommendation.SupersedesUID = &missing
+		},
+	} {
+		d := testDecision(uid, policy, time.Time{}, 1, nil)
+		d.Scenario.UID = uuid.Nil
+		d.Recommendation.UID = uuid.Nil
+		mutate(&d)
+		_, err = repo.PersistDecision(ctx, d)
+		invalid(err)
+		var n int64
+		if err := db.Table("scenario").Count(&n).Error; err != nil || n != 0 {
+			t.Fatalf("partial commit: %d, %v", n, err)
+		}
+	}
+	policy.Constraints = map[string]any{"invalid": math.NaN()}
+	_, err = repo.CreatePolicy(ctx, policy)
+	invalid(err)
+	policy.ObjectiveWeights = map[string]float64{"cost": math.NaN()}
+	_, err = repo.CreatePolicy(ctx, policy)
+	invalid(err)
+}
+
+func TestRecommendationCancellation(t *testing.T) {
+	_, repo, uid := openRecommendationDB(t)
+	policy := createTestPolicy(t, repo)
+	d := testDecision(uid, policy, time.Now().UTC(), 1, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	check := func(err error) {
+		t.Helper()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("lost cancellation: %v", err)
+		}
+	}
+	_, err := repo.GetPolicy(ctx, policy.UID)
+	check(err)
+	_, err = repo.GetLatestEnabledPolicy(ctx, policy.Name)
+	check(err)
+	_, err = repo.ListPolicies(ctx, policy.Name, true)
+	check(err)
+	_, err = repo.CreateScenario(ctx, d.Scenario)
+	check(err)
+	_, err = repo.CreateCandidate(ctx, d.Candidates[0])
+	check(err)
+	_, err = repo.CreateSimulation(ctx, d.Simulations[0])
+	check(err)
+	_, err = repo.CreateRecommendation(ctx, d.Recommendation)
+	check(err)
+	check(repo.CreateEvidence(ctx, uid, d.Evidence))
+	_, err = repo.CreateRiskAssessment(ctx, uid, d.RiskAssessment)
+	check(err)
+	_, err = repo.GetRecommendation(ctx, uid)
+	check(err)
+	_, err = repo.ListRecommendations(ctx, recommendation.RecommendationFilter{})
+	check(err)
+	_, err = repo.GetLatestRecommendation(ctx, uid)
+	check(err)
+	_, err = repo.ListScenarioComparisons(ctx, uid, 10)
+	check(err)
 }

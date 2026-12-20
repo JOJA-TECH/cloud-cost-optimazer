@@ -213,7 +213,7 @@ def _run_experiment(
     return {
         "validation_metrics": val_metrics,
         "test_metrics": {**test_metrics, **baseline_test},
-        "selected_model": best_model.named_steps["model"].__class__.__name__,
+        "selected_model": best_model.named_steps["regressor"].__class__.__name__,
         "imputation": imputation_report,
     }
 

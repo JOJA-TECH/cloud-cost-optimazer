@@ -61,7 +61,7 @@ export default function HistoryPage() {
           setOpen(hRes.data[0]?.id ?? null)
         }
       }
-    })
+    }).catch(console.error)
 
     getAuditEvents({
       entity_type: 'recommendation',

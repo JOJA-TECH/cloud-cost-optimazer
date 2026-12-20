@@ -956,33 +956,29 @@ def _build_hourly_features(
             "period_end_utc": end_utc,
         }
 
-        def avg_of(code: str) -> float | None:
+        def avg_of(code: str, period=period) -> float | None:
             if code not in pivot_avg.columns:
                 return None
             value = pivot_avg.at[period, code]
             return None if pd.isna(value) else float(value)
 
-        def max_of(code: str) -> float | None:
+        def max_of(code: str, period=period) -> float | None:
             if code not in pivot_max.columns:
                 return None
             value = pivot_max.at[period, code]
             return None if pd.isna(value) else float(value)
 
-        def sum_of(code: str) -> float | None:
+        def sum_of(code: str, period=period) -> float | None:
             if code not in pivot_sum.columns:
                 return None
             value = pivot_sum.at[period, code]
             return None if pd.isna(value) else float(value)
 
-        def n_of(code: str) -> int:
+        def n_of(code: str, period=period) -> int:
             if code not in pivot_n.columns:
                 return 0
             value = pivot_n.at[period, code]
             return 0 if pd.isna(value) else int(value)
-
-        cpu_values = pivot_avg.get("cpu_percent")
-        if cpu_values is not None and not pd.isna(cpu_values.at[period]):
-            [float(cpu_values.at[period])]
 
         row.update(
             {
@@ -1133,7 +1129,6 @@ def import_real_data(
     resources = _discover_resources(source, experiment_uid)
     if not resources:
         raise ValueError("the source experiment has no metric readings")
-    resources[0]
 
     for index, resource in enumerate(resources):
         is_primary = index == 0

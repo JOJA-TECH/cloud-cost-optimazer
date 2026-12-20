@@ -2,6 +2,48 @@
 
 Plataforma inteligente de optimización de costos en la nube para monitorear, analizar y recomendar configuraciones de recursos rentables en entornos de nube.
 
+## Análisis con SonarQube
+
+`sonar-project.properties` agrupa Python, Go, frontend e infraestructura en un
+proyecto. El análisis de cada lenguaje (por ejemplo, SQL) depende de la edición
+del servidor. Las pruebas y el código generado se separan del código de producción.
+La cobertura global combina los informes de pytest, Go y Vitest (LCOV).
+
+### Local (Linux, Docker, curl, uv, Go según `backend/go.mod`, Node.js 24 y pnpm 12)
+
+```bash
+# Primera vez; si ya existe, usa docker start sonarqube-local
+docker run -d --name sonarqube-local -p 127.0.0.1:9000:9000 \
+  -v cco-sonar-data:/opt/sonarqube/data sonarqube:community
+```
+
+Cuando [SonarQube](http://localhost:9000) esté listo, inicia sesión
+(`admin`/`admin` la primera vez), cambia la contraseña y genera un token en
+**My Account → Security**. Necesita permiso para analizar el proyecto y,
+si aún no existe, para crearlo. Desde la raíz, en Bash:
+
+```bash
+read -rsp 'Token local: ' SONAR_TOKEN
+SONAR_TOKEN="$SONAR_TOKEN" bash scripts/sonar-scan-local.sh
+unset SONAR_TOKEN
+```
+
+El script usa la red del host. Para otro servidor define `SONAR_HOST_URL`.
+Consulta el [panel local](http://localhost:9000/dashboard?id=JOJA-TECH_cloud-cost-optimazer)
+cuando termine de procesarse el análisis. Para ejecutar solo las pruebas y generar
+`coverage.xml`, `frontend/coverage/lcov.info` y `backend/cover.out`, usa
+`bash scripts/sonar-coverage.sh`. El informe de Vitest incluye líneas y ramas.
+
+### GitHub Actions
+
+En SonarQube Cloud vincula `JOJA-TECH_cloud-cost-optimazer` a `joja-tech` y
+desactiva el análisis automático para usar CI. Guarda el **token de Cloud**
+como secreto `SONAR_TOKEN` en **Settings → Secrets and variables → Actions**.
+El flujo **SonarQube Cloud Analysis** se ejecuta en pushes y PR internos hacia
+`main` y `develop`, o desde **Actions → Run workflow**. Los PR de forks y
+Dependabot se omiten porque no reciben el secreto de Actions.
+Si falla una suite, el análisis se detiene antes de publicar resultados.
+
 ## ¿Qué es este proyecto?
 
 Cloud Cost Optimizer es una plataforma de análisis y optimización de costos para bases de datos Azure SQL Database. Su objetivo es ayudar a equipos de FinOps, administradores de bases de datos e ingenieros de nube a determinar si sus recursos están correctamente dimensionados, analizando el comportamiento histórico de la carga de trabajo (percentiles, picos, tendencias de crecimiento) junto con los costos reales, para generar recomendaciones de capacidad basadas en evidencia.

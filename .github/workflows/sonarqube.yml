@@ -24,7 +24,9 @@ permissions:
 jobs:
   sonar-analysis:
     name: SonarQube Analysis
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -32,8 +34,30 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.14'
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+
+      - name: Test Python, frontend and Go with coverage
+        run: bash scripts/sonar-coverage.sh
+
       - name: Run SonarQube Scan
         uses: SonarSource/sonarqube-scan-action@v7
+        with:
+          args: -Dsonar.organization=joja-tech
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io

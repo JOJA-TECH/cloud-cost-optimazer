@@ -81,6 +81,8 @@ export default function ReportsPage() {
       setProjects(data)
       setProject(selected)
       setProjectId(selected)
+    }).catch(() => {
+      if (active) setError('Could not load resource projects.')
     })
     return () => { active = false }
   }, [])
@@ -450,6 +452,7 @@ export default function ReportsPage() {
                               <Button
                                 size="sm"
                                 variant="destructive"
+                                aria-label="Cancel job"
                                 onClick={() => handleCancel(r.job_uid)}
                                 className="px-2"
                               >
